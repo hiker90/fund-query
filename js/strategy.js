@@ -395,6 +395,16 @@ export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
   const takeProfitNav = strategy && avgCost > EPS ? avgCost * (1 + strategy.takeProfitPct / 100) : 0;
 
   const history = Array.isArray(fund.navHistory) ? fund.navHistory : [];
+
+  // 当日盈亏：当前净值相对上一交易日净值 × 已结算份额（当日买入份额不参与当日涨跌）。
+  // 上一交易日净值取 navHistory 中 date < navDate 的最近一条；缺失（如首次使用）时不计算（返回 0）。
+  const prevNavItem = history
+    .filter((item) => num(item.nav) > 0 && String(item.date) < String(fund.navDate || ''))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+  const prevNav = prevNavItem ? num(prevNavItem.nav) : 0;
+  const todayPnl = prevNav > EPS && nav > EPS ? (nav - prevNav) * settledShares : 0;
+  const todayBase = prevNav > EPS ? prevNav * settledShares : 0;
+
   const peakNav = Math.max(
     nav,
     ...history.map((item) => num(item.nav)),
@@ -416,7 +426,27 @@ export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
   const nextTier = tiers.find((tier) => !tier.executed && nav > tier.triggerNav) || null;
 
   const stopLossHit = Boolean(strategy) && avgCost > EPS && nav > 0 && nav <= stopLossNav + EPS;
-  const takeProfitHit = Boolean(strategy) && avgCost > EPS && nav > 0 && nav >= takeProfitNav - EPS;
+
+  // 止盈周期判定：最近一次止盈线上方卖出（SELL 成交净值 ≥ 止盈线）后，若净值未回落到止盈线下方，
+  // 本轮止盈视为已执行，抑制重复提示；净值回落至止盈线下方后重置，重新进入新周期
+  // （与回测 takeProfitSold 的周期重置口径一致）。低于止盈线的卖出（如止损/手动减仓）不触发判定。
+  let takeProfitDone = false;
+  if (strategy && takeProfitNav > EPS) {
+    const profitSells = (fund.trades || [])
+      .filter((t) => t && t.type === 'SELL' && !t.pending && num(t.nav) > 0 && num(t.nav) >= takeProfitNav - EPS)
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    const lastProfitSell = profitSells.length ? profitSells[profitSells.length - 1] : null;
+    if (lastProfitSell) {
+      const currentBelow = nav > 0 && nav < takeProfitNav - EPS;
+      const resetAfter = history.some(
+        (item) => num(item.nav) > 0 && String(item.date) >= String(lastProfitSell.date) && num(item.nav) < takeProfitNav - EPS
+      );
+      takeProfitDone = !currentBelow && !resetAfter;
+    }
+  }
+
+  const takeProfitHit =
+    Boolean(strategy) && avgCost > EPS && nav > 0 && nav >= takeProfitNav - EPS && !takeProfitDone;
   const trailingArmed = Boolean(strategy) && takeProfitNav > EPS && peakNav >= takeProfitNav - EPS;
   const trailingStopNav = strategy ? peakNav * (1 - strategy.trailingStopPct / 100) : 0;
   const trailingHit =
@@ -461,6 +491,9 @@ export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
     holdingPnl,
     holdingPnlPct,
     drawdownPct,
+    prevNav,
+    todayPnl,
+    todayBase,
     stopLossNav,
     takeProfitNav,
     peakNav,
@@ -473,6 +506,7 @@ export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
     nearStop,
     stopLossHit,
     takeProfitHit,
+    takeProfitDone,
     trailingHit,
     addBatches,
     assetKind
@@ -482,12 +516,16 @@ export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
 export function computePortfolio(state, metricsMap) {
   let cost = 0;
   let value = 0;
+  let todayPnl = 0;
+  let todayBase = 0;
   let updatedAt = 0;
   for (const fund of state.funds || []) {
     const metrics = metricsMap.get(fund.id);
     if (!metrics) continue;
     cost += metrics.position.cost;
     value += metrics.marketValue;
+    todayPnl += num(metrics.todayPnl);
+    todayBase += num(metrics.todayBase);
     updatedAt = Math.max(updatedAt, num(fund.navUpdatedAt));
   }
   const pnl = value - cost;
@@ -496,6 +534,8 @@ export function computePortfolio(state, metricsMap) {
     value,
     pnl,
     pnlPct: cost > EPS ? (pnl / cost) * 100 : 0,
+    todayPnl,
+    todayPnlPct: todayBase > EPS ? (todayPnl / todayBase) * 100 : 0,
     count: (state.funds || []).length,
     updatedAt
   };
@@ -1101,6 +1141,126 @@ export function backtestStrategy(navHistory, strategyKey, initialAmount = 10000,
     maxDrawdownPct,
     counts,
     addTotalAmount
+  };
+}
+
+/**
+ * 目标净值与观察基准（详情页「目标与观察」卡，纯函数）：
+ * - targetGapPct：距离目标净值的百分比差距 = (targetNav / 当前净值 − 1) × 100，
+ *   正 = 目标在上方（还需上涨），负 = 当前已超过目标
+ * - watchChangePct：当前净值相对观察基准的涨跌 = (当前净值 / 基准净值 − 1) × 100
+ * 未设置 / 数据无效 → null（界面显示「—」）。
+ */
+export function computeFundTargets(fund) {
+  const nav = num(fund && fund.nav);
+  const targetNav = num(fund && fund.targetNav);
+  const base = fund && fund.watchBase && typeof fund.watchBase === 'object' ? fund.watchBase : null;
+  const baseNav = num(base && base.nav);
+  const baseDate = base && typeof base.date === 'string' ? base.date : '';
+  return {
+    targetNav: targetNav > EPS ? targetNav : 0,
+    // 距离目标（相对当前净值）：正 = 目标在上方还需上涨，负 = 已超过
+    targetGapPct: targetNav > EPS && nav > EPS ? (targetNav / nav - 1) * 100 : null,
+    // 已超目标的幅度（相对目标净值）：仅 nav > targetNav 时有意义，否则 null
+    targetOvershootPct:
+      targetNav > EPS && nav > EPS && nav > targetNav ? (nav / targetNav - 1) * 100 : null,
+    watchBase: baseNav > EPS && /^\d{4}-\d{2}-\d{2}$/.test(baseDate) ? { date: baseDate, nav: baseNav } : null,
+    watchChangePct: baseNav > EPS && nav > EPS ? (nav / baseNav - 1) * 100 : null
+  };
+}
+
+/**
+ * 观察基准净值解析（纯函数）：取所选日期或其之前最近一个有净值记录的交易日。
+ * 仅限本地已有净值记录（navHistory / fund.navDate 恰为所选日）的日期：
+ * - 早于全部记录、或晚于最新净值日（尚无净值）→ null（由调用方提示）
+ */
+export function resolveWatchBaseNav(fund, dateStr) {
+  if (!dateStr || !fund) return null;
+  const date = String(dateStr);
+  const history = (Array.isArray(fund.navHistory) ? fund.navHistory : [])
+    .filter((h) => h && h.date && num(h.nav) > 0)
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  // 上界：最新净值日（navDate 与历史末条取较大者，防御脏数据）；所选日期晚于上界 → 尚无净值，拒绝
+  const lastHistory = history.length ? String(history[history.length - 1].date) : '';
+  const latestDate =
+    [String(fund.navDate || ''), lastHistory]
+      .filter(Boolean)
+      .sort()
+      .pop() || '';
+  if (latestDate && date > latestDate) return null;
+  const hit = history.filter((h) => String(h.date) <= date).pop();
+  if (hit) return { date: String(hit.date), nav: num(hit.nav) };
+  if (fund.navDate === date && num(fund.nav) > EPS) return { date, nav: num(fund.nav) };
+  return null;
+}
+
+/**
+ * 净值走势图几何常量（详情页 navChartCard 与触摸命中共用，改动需两处同步）。
+ */
+export const NAV_CHART_GEO = Object.freeze({ W: 320, H: 110, PX: 6, PY: 12 });
+
+/**
+ * 详情页净值走势卡数据：近 30 天净值点（升序）。不足 2 点返回空数组。
+ * navChartCard 渲染与触摸命中共用同一口径。
+ */
+export function navChartPoints(fund) {
+  const history = Array.isArray(fund && fund.navHistory) ? fund.navHistory : [];
+  const cutoff = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+  const list = history
+    .filter((p) => p && p.date && p.date >= cutoff && num(p.nav) > 0)
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  return list.length >= 2 ? list : [];
+}
+
+/**
+ * 净值走势图触摸命中（纯函数）：ratio ∈ [0,1]（触点相对图表宽度的比例）
+ * → 最近净值点（x 按日期线性映射，非等距）+ cursor 百分比坐标。
+ * 返回 { index, date, nav, xPct, yPct }。点数 <2 或输入无效 → null。
+ */
+export function navChartHit(pts, ratio) {
+  const list = (Array.isArray(pts) ? pts : [])
+    .map((p) => ({ date: String((p && p.date) || ''), nav: num(p && p.nav) }))
+    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && p.nav > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  if (list.length < 2) return null;
+  const r = Math.min(1, Math.max(0, num(ratio)));
+  const rFinite = Number.isFinite(r) ? r : 0;
+
+  const { W, H, PX, PY } = NAV_CHART_GEO;
+  const t0n = Date.parse(list[0].date);
+  const t1n = Date.parse(list[list.length - 1].date);
+  if (!Number.isFinite(t0n) || !Number.isFinite(t1n)) return null;
+  const span = Math.max(t1n - t0n, 86400000);
+
+  // ratio → viewBox x → 对应时刻 → 最近日期点
+  const x = PX + rFinite * (W - 2 * PX);
+  const t = t0n + ((x - PX) / (W - 2 * PX)) * span;
+  let index = 0;
+  let best = Infinity;
+  list.forEach((p, i) => {
+    const diff = Math.abs(Date.parse(p.date) - t);
+    if (diff < best) {
+      best = diff;
+      index = i;
+    }
+  });
+
+  const navs = list.map((p) => p.nav);
+  let min = Math.min(...navs);
+  let max = Math.max(...navs);
+  if (max - min < 1e-6) {
+    max = min * 1.001 + 0.001;
+    min = min * 0.999;
+  }
+  const hit = list[index];
+  const vx = PX + ((Date.parse(hit.date) - t0n) / span) * (W - 2 * PX);
+  const vy = PY + (1 - (hit.nav - min) / (max - min)) * (H - 2 * PY);
+  return {
+    index,
+    date: hit.date,
+    nav: hit.nav,
+    xPct: (vx / W) * 100,
+    yPct: (vy / H) * 100
   };
 }
 

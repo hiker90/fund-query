@@ -6,6 +6,8 @@ import {
   backtestStrategy,
   classifyAssetClass,
   computeFundMetrics,
+  computeFundTargets,
+  computePortfolio,
   computeMacroAdvice,
   computePosition,
   computeThreeAssetAllocation,
@@ -13,12 +15,16 @@ import {
   fundAssetKind,
   isOverseasFtype,
   isWeekday,
+  navChartHit,
+  navChartPoints,
+  NAV_CHART_GEO,
   nextSipDates,
   computeSipTrades,
   sipSyntheticTrade,
   recommendAssetScheme,
   resolveStrategyByKey,
   resolveTradeNav,
+  resolveWatchBaseNav,
   settlePendingTrades,
   simulateAdd,
   sparklineData,
@@ -171,6 +177,62 @@ test('止损触发状态', () => {
   const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
   assert.equal(metrics.stopLossHit, true);
   assert.equal(metrics.status, 'stop');
+});
+
+// ===== 止盈周期：卖出后抑制重复提示，净值回落至止盈线下方后重新进入新周期 =====
+
+const profitSell = (date, nav) => ({
+  id: `s-${date}`,
+  type: 'SELL',
+  date,
+  nav,
+  amount: nav * 4000,
+  shares: 4000,
+  fee: 0,
+  source: 'BASE',
+  tierIndex: null,
+  closed: false,
+  createdAt: 2
+});
+
+test('止盈卖出后：净值仍在上方不再重复提示止盈', () => {
+  // 买入 10000@1.0 → 止盈线 1.2；已按 1.25 卖出，当前净值仍 1.25 → 不再提示
+  const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.25)], { nav: 1.25 });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  assert.equal(metrics.takeProfitHit, false, '卖出后不再触发止盈提示');
+  assert.equal(metrics.takeProfitDone, true, '本轮止盈已执行');
+  assert.notEqual(metrics.status, 'takeProfit');
+});
+
+test('止盈卖出后：净值回落至止盈线下方，重新进入新周期可再次提示', () => {
+  // 卖出 1.25 后曾回落 1.1，现又站上 1.28 → 周期已重置，正常提示
+  const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.25)], {
+    nav: 1.28,
+    navHistory: [
+      { date: '2026-11-25', nav: 1.1 },
+      { date: '2026-11-30', nav: 1.28 }
+    ]
+  });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  assert.equal(metrics.takeProfitDone, false, '净值已回落后重置周期');
+  assert.equal(metrics.takeProfitHit, true, '重新站上止盈线再次提示');
+  assert.equal(metrics.status, 'takeProfit');
+});
+
+test('止盈周期：低于止盈线的卖出不计入已执行（如止损卖出）', () => {
+  // 卖出价 1.1 < 止盈线 1.2，不视为止盈卖出；当前净值回到止盈线上方仍应提示
+  const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.1)], { nav: 1.25 });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  assert.equal(metrics.takeProfitDone, false);
+  assert.equal(metrics.takeProfitHit, true);
+});
+
+test('止盈周期：当前净值已回落至止盈线下方时立即重置（不等历史确认）', () => {
+  // 卖出 1.25 后当前净值 1.15 已低于止盈线 1.2，即使历史无回落记录也重置
+  const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.25)], { nav: 1.15 });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  assert.equal(metrics.takeProfitDone, false);
+  assert.equal(metrics.takeProfitHit, false, '净值低于止盈线本身不触发');
 });
 
 test('策略校验：档位跌幅必须严格递增', () => {
@@ -402,6 +464,209 @@ test('当日买入：shares 缺失时按 amount/nav 推导市值', () => {
   const metrics = computeFundMetrics(fund, 'NORMAL');
   // 已结算 10000 × 1.9 + 今日买入 2000 份 × 成交净值 2 = 23000
   close(metrics.marketValue, 23000, 1e-6, 'shares 缺失按 amount/nav 推导');
+});
+
+// ===== 当日盈亏（当前净值 vs 上一交易日净值 × 已结算份额） =====
+
+test('当日盈亏：按上一交易日净值差 × 已结算份额计算', () => {
+  // 昨日 1.0 → 今日 1.05，持有 10000 份（无今日买入）→ +500
+  const fund = fundWith([buy('2026-01-01', 1, 10000)], {
+    nav: 1.05,
+    navDate: '2026-11-20',
+    navHistory: [
+      { date: '2026-11-19', nav: 1.0 },
+      { date: '2026-11-20', nav: 1.05 }
+    ]
+  });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  close(metrics.prevNav, 1.0, 1e-9, '上一交易日净值');
+  close(metrics.todayPnl, 500, 1e-6, '当日盈亏');
+  close(metrics.todayBase, 10000, 1e-6, '当日盈亏基准');
+});
+
+test('当日盈亏：当日买入份额不参与当日涨跌', () => {
+  // 昨日持有 10000 份 + 今日买入 5000@1.05（不参与涨跌）→ 只算 10000 份的 0.05 差值
+  const fund = fundWith([buy('2026-01-01', 1, 10000), buy(todayIso, 1.05, 5250)], {
+    nav: 1.05,
+    navDate: todayIso,
+    navHistory: [
+      { date: '2026-11-19', nav: 1.0 },
+      { date: todayIso, nav: 1.05 }
+    ]
+  });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  close(metrics.todayPnl, 500, 1e-6, '只算已结算份额的当日盈亏');
+});
+
+test('当日盈亏：无上一交易日净值时不计算（返回 0）', () => {
+  // navHistory 只有当日一条（如首次使用），无法计算当日盈亏
+  const fund = fundWith([buy('2026-01-01', 1, 10000)], {
+    nav: 1.05,
+    navDate: '2026-11-20',
+    navHistory: [{ date: '2026-11-20', nav: 1.05 }]
+  });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  close(metrics.todayPnl, 0, 1e-9, '缺失基准不计算');
+  close(metrics.todayBase, 0, 1e-9, '基准为 0');
+});
+
+test('当日盈亏：空仓基金不产生当日盈亏', () => {
+  const fund = fundWith([], {
+    nav: 1.05,
+    navDate: '2026-11-20',
+    navHistory: [
+      { date: '2026-11-19', nav: 1.0 },
+      { date: '2026-11-20', nav: 1.05 }
+    ]
+  });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  close(metrics.todayPnl, 0, 1e-9, '无持仓当日盈亏为 0');
+});
+
+test('computePortfolio：当日盈亏按基准聚合为百分比', () => {
+  const state = { funds: [{ id: 'a', navUpdatedAt: 0 }, { id: 'b', navUpdatedAt: 0 }] };
+  const metricsMap = new Map([
+    ['a', { position: { cost: 10000 }, marketValue: 10500, todayPnl: 500, todayBase: 10000 }],
+    ['b', { position: { cost: 20000 }, marketValue: 19800, todayPnl: -200, todayBase: 20000 }]
+  ]);
+  const portfolio = computePortfolio(state, metricsMap);
+  close(portfolio.todayPnl, 300, 1e-6, '当日盈亏求和');
+  close(portfolio.todayPnlPct, 1, 1e-9, '300 / 30000 = 1%');
+});
+
+// ===== 净值走势触摸查看（navChartPoints / navChartHit） =====
+
+test('navChartPoints：取近 30 天有效净值点并升序排列', () => {
+  const recent = (daysAgo, nav) => ({
+    date: new Date(Date.now() - daysAgo * 86400000).toISOString().slice(0, 10),
+    nav
+  });
+  const fund = fundWith([], {
+    navHistory: [
+      recent(40, 1.0),   // 超出 30 天窗口 → 过滤
+      recent(3, 1.2),
+      recent(5, 1.1),    // 乱序输入 → 排序纠正
+      recent(2, 0),      // 无效净值 → 过滤
+      recent(1, 1.3)
+    ]
+  });
+  const pts = navChartPoints(fund);
+  assert.equal(pts.length, 3, '窗口内有效点 3 个');
+  assert.ok(pts[0].date <= pts[1].date && pts[1].date <= pts[2].date, '按日期升序');
+  // 不足 2 点 → 空数组
+  assert.deepEqual(navChartPoints(fundWith([], { navHistory: [recent(1, 1.0)] })), []);
+  assert.deepEqual(navChartPoints(fundWith([], { navHistory: [] })), []);
+});
+
+test('navChartHit：ratio 两端命中首末点，坐标与几何常量一致', () => {
+  const pts = [
+    { date: '2026-11-01', nav: 1.0 },
+    { date: '2026-11-11', nav: 1.2 },
+    { date: '2026-11-21', nav: 1.1 }
+  ];
+  const first = navChartHit(pts, 0);
+  assert.equal(first.index, 0, 'ratio 0 → 首点');
+  assert.equal(first.date, '2026-11-01');
+  close(first.xPct, (NAV_CHART_GEO.PX / NAV_CHART_GEO.W) * 100, 1e-6, '首点 x 百分比');
+  const last = navChartHit(pts, 1);
+  assert.equal(last.index, 2, 'ratio 1 → 末点');
+  close(last.xPct, ((NAV_CHART_GEO.W - NAV_CHART_GEO.PX) / NAV_CHART_GEO.W) * 100, 1e-6, '末点 x 百分比');
+});
+
+test('navChartHit：日期非等距时命中最近日期点（周末空档）', () => {
+  // 日期 0 / 1 / 10 天跨度：ratio 0.9 靠近末段 → 命中第 3 点；ratio 0.05 → 第 1 点
+  const pts = [
+    { date: '2026-11-01', nav: 1.0 },
+    { date: '2026-11-02', nav: 1.1 },
+    { date: '2026-11-11', nav: 1.2 }
+  ];
+  assert.equal(navChartHit(pts, 0.9).index, 2, '靠末段命中末点');
+  assert.equal(navChartHit(pts, 0.05).index, 0, '靠首段命中首点');
+});
+
+test('navChartHit：无效输入 → null；y 百分比在图内', () => {
+  const pts = [
+    { date: '2026-11-01', nav: 1.0 },
+    { date: '2026-11-30', nav: 1.2 }
+  ];
+  const mid = navChartHit(pts, 0.5);
+  assert.ok(mid.yPct > 0 && mid.yPct < 100, 'y 百分比在 0–100 内');
+  assert.equal(navChartHit(pts, NaN).index, 0, '非法 ratio 按 0 钳制 → 首点');
+  assert.equal(navChartHit([], 0.5), null, '点数不足');
+  assert.equal(navChartHit([{ date: 'bad', nav: 1 }, { date: '2026-11-01', nav: 1 }], 0.5), null, '非法日期过滤后不足');
+});
+
+// ===== 目标净值与观察基准（详情页「目标与观察」卡） =====
+
+test('computeFundTargets：目标在上方显示还需上涨的百分比', () => {
+  // 当前 1.0，目标 1.25 → 还需上涨 25%
+  const fund = fundWith([], { nav: 1.0, targetNav: 1.25 });
+  const t = computeFundTargets(fund);
+  close(t.targetNav, 1.25, 1e-9, '目标净值');
+  close(t.targetGapPct, 25, 1e-9, '距离目标 +25%');
+});
+
+test('computeFundTargets：已超过目标显示负差距与超出幅度', () => {
+  // 当前 1.2，目标 1.0 → gap = -16.67%（回到目标需下跌），超出幅度 = +20%（相对目标）
+  const fund = fundWith([], { nav: 1.2, targetNav: 1.0 });
+  const t = computeFundTargets(fund);
+  close(t.targetGapPct, (1.0 / 1.2 - 1) * 100, 1e-9, '距目标（相对当前）');
+  close(t.targetOvershootPct, 20, 1e-9, '已超目标幅度（相对目标）');
+  // 未超时 overshoot 为 null
+  const below = computeFundTargets(fundWith([], { nav: 1.0, targetNav: 1.25 }));
+  assert.equal(below.targetOvershootPct, null);
+});
+
+test('computeFundTargets：未设置/无效数据返回 null 或 0', () => {
+  const t = computeFundTargets(fundWith([], { nav: 1.0 }));
+  close(t.targetNav, 0, 1e-9, '未设置目标为 0');
+  assert.equal(t.targetGapPct, null, '未设置差距为 null');
+  assert.equal(t.watchBase, null, '未设置基准为 null');
+  assert.equal(t.watchChangePct, null, '未设置基准涨跌为 null');
+  // 非法基准（无日期/净值非正）→ 视为未设置
+  const bad = computeFundTargets(fundWith([], { nav: 1.0, watchBase: { date: '', nav: 1.1 } }));
+  assert.equal(bad.watchBase, null);
+  const bad2 = computeFundTargets(fundWith([], { nav: 1.0, watchBase: { date: '2026-12-01', nav: 0 } }));
+  assert.equal(bad2.watchBase, null);
+});
+
+test('computeFundTargets：观察基准涨跌百分比', () => {
+  // 基准 1.1，当前 1.0 → -9.09%；基准 0.9，当前 1.0 → +11.11%
+  const down = computeFundTargets(fundWith([], { nav: 1.0, watchBase: { date: '2026-12-01', nav: 1.1 } }));
+  close(down.watchChangePct, (1.0 / 1.1 - 1) * 100, 1e-9, '相对基准下跌');
+  const up = computeFundTargets(fundWith([], { nav: 1.0, watchBase: { date: '2026-12-01', nav: 0.9 } }));
+  close(up.watchChangePct, (1.0 / 0.9 - 1) * 100, 1e-9, '相对基准上涨');
+});
+
+test('resolveWatchBaseNav：精确命中与周末自动取之前最近交易日', () => {
+  const fund = fundWith([], {
+    navHistory: [
+      { date: '2026-11-27', nav: 1.1 }, // 周五
+      { date: '2026-11-30', nav: 1.2 }  // 周一
+    ]
+  });
+  const exact = resolveWatchBaseNav(fund, '2026-11-27');
+  assert.equal(exact.date, '2026-11-27');
+  close(exact.nav, 1.1, 1e-9, '精确命中');
+  const weekend = resolveWatchBaseNav(fund, '2026-11-28'); // 周六，无净值
+  assert.equal(weekend.date, '2026-11-27', '周末取之前最近交易日');
+  close(weekend.nav, 1.1, 1e-9);
+});
+
+test('resolveWatchBaseNav：早于全部记录 / 晚于最新净值日 → null', () => {
+  const fund = fundWith([], {
+    nav: 1.2,
+    navDate: '2026-11-30',
+    navHistory: [{ date: '2026-11-30', nav: 1.2 }]
+  });
+  assert.equal(resolveWatchBaseNav(fund, '2026-11-20'), null, '早于本地记录不可作基准');
+  assert.equal(resolveWatchBaseNav(fund, '2026-12-01'), null, '未来日期尚无净值');
+  assert.equal(resolveWatchBaseNav(fund, ''), null, '空日期');
+  // navDate 恰为所选日但不在 navHistory 中 → 用 fund.nav 兜底
+  const fundNoHistory = fundWith([], { nav: 1.5, navDate: '2026-11-30', navHistory: [] });
+  const fallback = resolveWatchBaseNav(fundNoHistory, '2026-11-30');
+  assert.equal(fallback.date, '2026-11-30');
+  close(fallback.nav, 1.5, 1e-9);
 });
 
 // ===== 基金自动归类 classifyAssetClass（F10 FTYPE → 三资产） =====

@@ -9,7 +9,7 @@ import {
   todayISO,
   toneClass
 } from './ui.js';
-import { simulateAdd, computeAllocation, computeThreeAssetAllocation, ASSET_CLASSES, parseBatchText, recommendAssetScheme, resolveTradeNav, STRATEGY_PRESETS, STRATEGY_KEYS, cloneStrategyPreset, computeMacroAdvice, sparklineData, summarizeAttention, SIP_WEEKDAYS } from './strategy.js';
+import { simulateAdd, computeAllocation, computeThreeAssetAllocation, ASSET_CLASSES, parseBatchText, recommendAssetScheme, resolveTradeNav, computeFundTargets, navChartPoints, navChartHit, NAV_CHART_GEO, STRATEGY_PRESETS, STRATEGY_KEYS, cloneStrategyPreset, computeMacroAdvice, sparklineData, summarizeAttention, SIP_WEEKDAYS } from './strategy.js';
 
 const STATUS_META = {
   normal: { label: '运行中', tone: 'ok', rank: 5 },
@@ -278,14 +278,19 @@ export function holdingsPage(state, metricsMap, { refreshing = false, filterStat
 
   let cost = 0;
   let value = 0;
+  let todayPnl = 0;
+  let todayBase = 0;
   let updatedAt = 0;
   fullList.forEach((m) => {
     cost += m.position.cost;
     value += m.marketValue;
+    todayPnl += num(m.todayPnl);
+    todayBase += num(m.todayBase);
     updatedAt = Math.max(updatedAt, num(m.fund.navUpdatedAt));
   });
   const pnl = value - cost;
   const pnlPct = cost > 0 ? (pnl / cost) * 100 : 0;
+  const todayPnlPct = todayBase > 0 ? (todayPnl / todayBase) * 100 : 0;
   const updatedLabel = updatedAt
     ? new Date(updatedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
     : '尚未刷新';
@@ -343,6 +348,14 @@ export function holdingsPage(state, metricsMap, { refreshing = false, filterStat
           <div>
             <span>持仓盈亏</span>
             <b class="num ${toneClass(pnl)}">${pnl >= 0 ? '+' : ''}${fmtMoney(pnl)} <em>${fmtPct(pnlPct)}</em></b>
+          </div>
+          <div>
+            <span>当日盈亏</span>
+            <b class="num ${todayBase > 0 ? toneClass(todayPnl) : ''}">${
+              todayBase > 0
+                ? `${todayPnl >= 0 ? '+' : ''}${fmtMoney(todayPnl)} <em>${fmtPct(todayPnlPct)}</em>`
+                : '—'
+            }</b>
           </div>
           <div>
             <span>持仓成本</span>
@@ -893,6 +906,94 @@ function tradesCard(metrics) {
     </section>`;
 }
 
+/** 详情页「目标与观察」卡：目标净值差距 + 观察基准涨跌 */
+function targetsCard(metrics) {
+  const { fund } = metrics;
+  const t = computeFundTargets(fund);
+
+  const targetHtml = t.targetNav > 0
+    ? `
+      <div class="sip-summary">
+        <div><span>目标净值</span><b class="num">${fmtNav(t.targetNav)}</b></div>
+        <div><span>当前净值</span><b class="num">${fmtNav(metrics.nav)}</b></div>
+        <div><span>距离目标</span><b class="num ${t.targetGapPct >= 0 ? 'up' : 'down'}">${
+          t.targetGapPct >= 0
+            ? `<em>还需上涨</em> ${fmtPct(t.targetGapPct, { signed: true })}`
+            : `<em>已超目标</em> +${fmtPct(t.targetOvershootPct)}`
+        }</b></div>
+      </div>
+      <div class="button-grid">
+        <button class="btn ghost" type="button" data-action="open-target" data-fund="${esc(fund.id)}">修改目标</button>
+        <button class="btn ghost danger-text" type="button" data-action="clear-target" data-fund="${esc(fund.id)}">清除目标</button>
+      </div>`
+    : `
+      <p class="card-empty">未设置目标净值。</p>
+      <div class="button-grid">
+        <button class="btn ghost" type="button" data-action="open-target" data-fund="${esc(fund.id)}">设置目标净值</button>
+      </div>`;
+
+  const watchHtml = t.watchBase
+    ? `
+      <div class="sip-summary">
+        <div><span>基准日期</span><b>${esc(t.watchBase.date)}</b></div>
+        <div><span>基准净值</span><b class="num">${fmtNav(t.watchBase.nav)}</b></div>
+        <div><span>相对基准</span><b class="num ${toneClass(t.watchChangePct)}">${fmtPct(t.watchChangePct, { signed: true })}</b></div>
+      </div>
+      <div class="button-grid">
+        <button class="btn ghost" type="button" data-action="open-watch" data-fund="${esc(fund.id)}">修改基准</button>
+        <button class="btn ghost danger-text" type="button" data-action="clear-watch" data-fund="${esc(fund.id)}">清除基准</button>
+      </div>`
+    : `
+      <p class="card-empty">未设置观察基准。</p>
+      <div class="button-grid">
+        <button class="btn ghost" type="button" data-action="open-watch" data-fund="${esc(fund.id)}">设置观察基准</button>
+      </div>`;
+
+  return `
+    <section class="card sip-card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">目标与观察</h2>
+          <p class="card-sub">目标净值差距 · 自选日期基准涨跌</p>
+        </div>
+      </div>
+      <p class="card-sub">目标净值</p>
+      ${targetHtml}
+      <p class="card-sub">观察基准</p>
+      ${watchHtml}
+    </section>`;
+}
+
+/** 目标净值设置 sheet */
+export function targetSheet(fund) {
+  return {
+    title: '目标净值',
+    subtitle: `${fund.name || fund.code} · 距离目标的百分比差距`,
+    body: `
+      <form class="form" data-form="save-target" data-fund="${esc(fund.id)}">
+        <p class="hint">设置后卡片显示当前净值到达目标还需上涨（或已超过）的百分比。</p>
+        ${field({ label: '目标净值', name: 'targetNav', value: num(fund.targetNav) > 0 ? fund.targetNav : '', placeholder: '1.2500' })}
+        <button class="btn primary block" type="submit">保存目标净值</button>
+      </form>`,
+    tall: false
+  };
+}
+
+/** 观察基准设置 sheet：选日期，以该日（或其之前最近有记录交易日）的净值为基准 */
+export function watchSheet(fund) {
+  return {
+    title: '观察基准',
+    subtitle: `${fund.name || fund.code} · 自选日期的净值作为基准`,
+    body: `
+      <form class="form" data-form="save-watch" data-fund="${esc(fund.id)}">
+        <p class="hint">以所选日期（无净值的非交易日自动取其之前最近一个有记录的交易日）的净值作为基准，显示当前相对基准的涨跌百分比。仅限本地已有净值记录的日期。</p>
+        ${field({ label: '基准日期', name: 'baseDate', type: 'date', inputmode: 'none', value: fund.watchBase && fund.watchBase.date ? fund.watchBase.date : '' })}
+        <button class="btn primary block" type="submit">保存观察基准</button>
+      </form>`,
+    tall: false
+  };
+}
+
 /** 详情页定投计划卡 */
 function sipCard(metrics) {
   const { fund } = metrics;
@@ -1010,11 +1111,9 @@ function macroAdviceCard(metrics, macro) {
     </section>`;
 }
 
-/** 近一月净值走势卡：SVG 折线 + 面积，数据不足时显示空态 */
+/** 近一月净值走势卡：SVG 折线 + 面积 + 触摸查看净值点（cursor 为预置 DOM，手势直接更新） */
 function navChartCard(fund) {
-  const history = Array.isArray(fund.navHistory) ? fund.navHistory : [];
-  const cutoff = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-  const pts = history.filter((p) => p.date >= cutoff);
+  const pts = navChartPoints(fund);
 
   if (pts.length < 2) {
     return `
@@ -1029,14 +1128,9 @@ function navChartCard(fund) {
       </section>`;
   }
 
-  const W = 320;
-  const H = 110;
-  const PX = 6;
-  const PY = 12;
-  const t0 = pts[0].date;
-  const t1 = pts[pts.length - 1].date;
-  const t0n = Date.parse(t0);
-  const t1n = Date.parse(t1);
+  const { W, H, PX, PY } = NAV_CHART_GEO;
+  const t0n = Date.parse(pts[0].date);
+  const t1n = Date.parse(pts[pts.length - 1].date);
   const navs = pts.map((p) => p.nav);
   let min = Math.min(...navs);
   let max = Math.max(...navs);
@@ -1063,20 +1157,31 @@ function navChartCard(fund) {
       <div class="card-head">
         <div>
           <h2 class="card-title">净值走势</h2>
-          <p class="card-sub">${fmtDate(t0)} → ${fmtDate(t1)} · 共 ${pts.length} 个净值点</p>
+          <p class="card-sub">${fmtDate(pts[0].date)} → ${fmtDate(pts[pts.length - 1].date)} · 共 ${pts.length} 个净值点</p>
         </div>
         <strong class="num ${toneClass(chgPct)}">${fmtPct(chgPct, { signed: true })}</strong>
       </div>
-      <svg class="nav-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-        <path class="nav-chart-area ${dir}" d="${areaPath}" fill-opacity="0.08"/>
-        <polyline class="nav-chart-line ${dir}" points="${line}"/>
-        <circle class="nav-chart-dot ${dir}" cx="${lastPt[0].toFixed(1)}" cy="${lastPt[1].toFixed(1)}" r="3"/>
-      </svg>
+      <div class="chart-readout" data-chart-readout>
+        <span data-chart-readout-date>${esc(fmtDate(pts[pts.length - 1].date))}</span>
+        <b class="num" data-chart-readout-nav>${fmtNav(pts[pts.length - 1].nav)}</b>
+      </div>
+      <div class="chart-stage" data-chart="${esc(fund.id)}">
+        <svg class="nav-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+          <path class="nav-chart-area ${dir}" d="${areaPath}" fill-opacity="0.08"/>
+          <polyline class="nav-chart-line ${dir}" points="${line}"/>
+          <circle class="nav-chart-dot ${dir}" cx="${lastPt[0].toFixed(1)}" cy="${lastPt[1].toFixed(1)}" r="3"/>
+        </svg>
+        <div class="chart-cursor" data-chart-cursor hidden>
+          <i class="chart-cursor-line"></i>
+          <em class="chart-cursor-dot"></em>
+        </div>
+      </div>
       <div class="nav-chart-foot">
         <span>最低 <b class="num">${fmtNav(min)}</b></span>
         <span>最高 <b class="num">${fmtNav(max)}</b></span>
         <span>最新 <b class="num">${fmtNav(pts[pts.length - 1].nav)}</b></span>
       </div>
+      <p class="chart-hint">触摸图表可查看每个净值点</p>
     </section>`;
 }
 
@@ -1132,6 +1237,7 @@ export function detailPage(metrics, macro = null) {
       </section>
 
       ${navChartCard(fund)}
+      ${targetsCard(metrics)}
       ${sipCard(metrics)}
       ${ASSET_KIND_LABELS[metrics.assetKind] ? macroAdviceCard(metrics, macro) : ruleLadder(metrics)}
       ${tiersCard(metrics)}

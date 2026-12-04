@@ -7,10 +7,13 @@ import {
   fundAssetKind,
   computeValuationLevel,
   computeSipTrades,
+  navChartHit,
+  navChartPoints,
   num,
   parseBatchText,
   resolveStrategyByKey,
   resolveTradeNav,
+  resolveWatchBaseNav,
   settlePendingTrades,
   simulateAdd,
   STRATEGY_KEYS,
@@ -478,6 +481,139 @@ function handleSip(form) {
   render();
   toast(prev ? '定投计划已更新，自下一执行期生效' : '定投计划已保存', 'success');
 }
+
+/** 目标净值：打开设置 sheet / 保存 / 清除 */
+function openTarget(fundId) {
+  const fund = getFund(fundId);
+  if (!fund) return;
+  showSheet(views.targetSheet(fund));
+}
+
+function handleTarget(form) {
+  const fund = getFund(form.dataset.fund);
+  if (!fund) return;
+  const targetNav = num(form.elements.targetNav.value);
+  if (!(targetNav > 0)) {
+    toast('请填写有效的目标净值', 'error');
+    return;
+  }
+  fund.targetNav = targetNav;
+  store.save(state);
+  hideSheet();
+  render();
+  toast('目标净值已保存', 'success');
+}
+
+function clearTarget(fundId) {
+  const fund = getFund(fundId);
+  if (!fund || !(num(fund.targetNav) > 0)) return;
+  fund.targetNav = 0;
+  store.save(state);
+  render();
+  toast('已清除目标净值', 'success');
+}
+
+/** 观察基准：打开设置 sheet / 保存（解析所选日期净值）/ 清除 */
+function openWatch(fundId) {
+  const fund = getFund(fundId);
+  if (!fund) return;
+  showSheet(views.watchSheet(fund));
+}
+
+function handleWatch(form) {
+  const fund = getFund(form.dataset.fund);
+  if (!fund) return;
+  const date = String(form.elements.baseDate.value || '');
+  if (!date) {
+    toast('请选择基准日期', 'error');
+    return;
+  }
+  const base = resolveWatchBaseNav(fund, date);
+  if (!base) {
+    toast('所选日期暂无本地净值记录，请选择已有记录的日期', 'error');
+    return;
+  }
+  fund.watchBase = { date: base.date, nav: base.nav };
+  store.save(state);
+  hideSheet();
+  render();
+  toast(`观察基准已保存：${base.date} 净值 ${base.nav.toFixed(4)}`, 'success');
+}
+
+function clearWatch(fundId) {
+  const fund = getFund(fundId);
+  if (!fund || !fund.watchBase) return;
+  fund.watchBase = null;
+  store.save(state);
+  render();
+  toast('已清除观察基准', 'success');
+}
+
+// ===== 净值走势触摸查看 =====
+// 说明：cursor 为纯视觉瞬时态（不持久、不进 state），触摸/拖动为高频手势，
+// 直接更新预置 cursor DOM 而不经 render() 整页重建（性能与手势连续性），属于渲染规则的特例。
+
+/** 触点 clientX → 相对 chart-stage 宽度的比例（0–1） */
+function pointerRatio(stage, clientX) {
+  const rect = stage.getBoundingClientRect();
+  if (!(rect.width > 0)) return 0;
+  return (clientX - rect.left) / rect.width;
+}
+
+/** 更新走势图 cursor：命中最近净值点，更新竖线/圆点位置与图上方固定读数条内容 */
+function updateChartCursor(stage, ratio) {
+  const fund = getFund(stage.dataset.chart);
+  const cursor = stage.querySelector('[data-chart-cursor]');
+  if (!fund || !cursor) return;
+  const hit = navChartHit(navChartPoints(fund), ratio);
+  if (!hit) return;
+  cursor.hidden = false;
+  const line = cursor.querySelector('.chart-cursor-line');
+  const dot = cursor.querySelector('.chart-cursor-dot');
+  if (line) line.style.left = `${hit.xPct.toFixed(2)}%`;
+  if (dot) {
+    dot.style.left = `${hit.xPct.toFixed(2)}%`;
+    dot.style.top = `${hit.yPct.toFixed(2)}%`;
+  }
+  // 读数条固定在图上方（不随触点漂移）：更新日期与净值
+  const card = stage.closest('.nav-chart');
+  const readout = card && card.querySelector('[data-chart-readout]');
+  if (readout) {
+    const dateEl = readout.querySelector('[data-chart-readout-date]');
+    const navEl = readout.querySelector('[data-chart-readout-nav]');
+    if (dateEl) dateEl.textContent = hit.date.slice(5, 7) + '-' + hit.date.slice(8, 10);
+    if (navEl) navEl.textContent = hit.nav.toFixed(4);
+  }
+}
+
+/** 隐藏走势图 cursor */
+function hideChartCursor(stage) {
+  const cursor = stage.querySelector('[data-chart-cursor]');
+  if (cursor) cursor.hidden = true;
+}
+
+let chartPointerActive = false;
+
+document.addEventListener('pointerdown', (event) => {
+  const stage = event.target.closest('.chart-stage[data-chart]');
+  if (!stage) return;
+  chartPointerActive = true;
+  updateChartCursor(stage, pointerRatio(stage, event.clientX));
+});
+
+document.addEventListener('pointermove', (event) => {
+  if (!chartPointerActive) return;
+  const stage = event.target.closest('.chart-stage[data-chart]');
+  if (stage) updateChartCursor(stage, pointerRatio(stage, event.clientX));
+});
+
+document.addEventListener('pointerup', () => {
+  chartPointerActive = false; // 松手后保留显示，便于查看；再次触摸其他位置更新，重新渲染自动复位
+});
+
+document.addEventListener('pointercancel', () => {
+  chartPointerActive = false;
+});
 
 function stopSip(fundId) {
   const fund = getFund(fundId);
@@ -1472,6 +1608,18 @@ document.addEventListener('click', (event) => {
     case 'stop-sip':
       stopSip(target.dataset.fund);
       break;
+    case 'open-target':
+      openTarget(target.dataset.fund);
+      break;
+    case 'clear-target':
+      clearTarget(target.dataset.fund);
+      break;
+    case 'open-watch':
+      openWatch(target.dataset.fund);
+      break;
+    case 'clear-watch':
+      clearWatch(target.dataset.fund);
+      break;
     case 'pick-sip-weekday': {
       sipWeekdayDraft = Number(target.dataset.day) || 1;
       const group = target.closest('[data-action-group="sip-weekday"]');
@@ -1554,6 +1702,12 @@ document.addEventListener('submit', (event) => {
       break;
     case 'save-sip':
       handleSip(form);
+      break;
+    case 'save-target':
+      handleTarget(form);
+      break;
+    case 'save-watch':
+      handleWatch(form);
       break;
     default:
       break;

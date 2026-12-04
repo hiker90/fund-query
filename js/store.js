@@ -243,8 +243,20 @@ function sanitizeFund(fund) {
     trades,
     sip: fund.sip,
     tierState: Array.isArray(fund.tierState) ? fund.tierState.map(Boolean) : [],
-    logicIntact: fund.logicIntact !== false
+    logicIntact: fund.logicIntact !== false,
+    // 目标净值（0 = 未设置）
+    targetNav: num(fund.targetNav),
+    // 观察基准（null = 未设置）：存解析后的基准日期与净值，不依赖 navHistory 存活
+    watchBase: sanitizeWatchBase(fund.watchBase)
   };
+}
+
+/** 观察基准清洗：日期格式合法且净值 > 0 才保留，否则置 null */
+function sanitizeWatchBase(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date) ? raw.date : '';
+  const nav = num(raw.nav);
+  return date && nav > 0 ? { date, nav } : null;
 }
 
 export function normalizeState(raw) {
