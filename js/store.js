@@ -244,6 +244,13 @@ function sanitizeFund(fund) {
     sip: fund.sip,
     tierState: Array.isArray(fund.tierState) ? fund.tierState.map(Boolean) : [],
     logicIntact: fund.logicIntact !== false,
+    // 移动止盈峰值（0 = 未初始化）：统计窗口内最高净值，持久化防 navHistory 滚动截断
+    peakNav: num(fund.peakNav),
+    // 峰值统计开始时间（'' = 默认 max(首次使用应用, 建仓日)）：用户覆盖值
+    peakStartDate:
+      typeof fund.peakStartDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fund.peakStartDate)
+        ? fund.peakStartDate
+        : '',
     // 目标净值（0 = 未设置）：旧版手输字段，targetBase 存在时以 targetBase 为权威
     targetNav: num(fund.targetNav),
     // 目标净值来源日期（null = 未设置）：存解析后的目标日期与净值，不依赖 navHistory 存活

@@ -11,6 +11,7 @@ import {
   computePortfolio,
   computeMacroAdvice,
   computePosition,
+  computePeakNav,
   computeThreeAssetAllocation,
   computeValuationLevel,
   fundAssetKind,
@@ -25,6 +26,7 @@ import {
   sipSyntheticTrade,
   recommendAssetScheme,
   resolveStrategyByKey,
+  resolvePeakStartDate,
   resolveTradeNav,
   computePeriodReturn,
   resolvePeriodStartDate,
@@ -175,6 +177,64 @@ test('移动止盈：峰值达到止盈线后回撤 8% 触发', () => {
   assert.equal(metrics.trailingArmed, true);
   assert.equal(metrics.trailingHit, true);
   assert.equal(metrics.status, 'trailing');
+});
+
+test('resolvePeakStartDate：默认取建仓日与本地净值最早日较晚者，手动覆盖优先', () => {
+  // 净值最早日早于建仓日 → 取建仓日（建仓前净值不抬峰）
+  const fundA = fundWith([buy('2025-06-01', 1, 10000)], {
+    navHistory: [{ date: '2025-03-01', nav: 1.2 }]
+  });
+  assert.equal(resolvePeakStartDate(fundA), '2025-06-01');
+  // 净值最早日晚于建仓日（历史滚动截断只剩后段）→ 取净值最早日
+  const fundB = fundWith([buy('2025-01-01', 1, 10000)], {
+    navHistory: [{ date: '2025-08-01', nav: 1.2 }]
+  });
+  assert.equal(resolvePeakStartDate(fundB), '2025-08-01');
+  // 手动覆盖优先于默认
+  const fundC = fundWith([buy('2025-06-01', 1, 10000)], { peakStartDate: '2025-03-01' });
+  assert.equal(resolvePeakStartDate(fundC), '2025-03-01');
+  // 无买入、无净值历史 → ''（统计全部历史）
+  assert.equal(resolvePeakStartDate(fundWith([])), '');
+  // 定投起始日参与建仓日判定
+  const fundSip = fundWith([], { sip: { enabled: true, freq: 'WEEKLY', weekday: 1, amount: 500, startDate: '2025-04-01', totalShares: 100, totalAmount: 500, lastDate: '2025-04-01' } });
+  assert.equal(resolvePeakStartDate(fundSip), '2025-04-01');
+});
+
+test('computePeakNav：建仓前高点不计入，手动提前起点后计入', () => {
+  const fund = fundWith([buy('2026-01-01', 1, 10000)], {
+    nav: 1.1,
+    navHistory: [
+      { date: '2025-08-01', nav: 1.9 }, // 建仓前高点
+      { date: '2026-03-01', nav: 1.3 },
+      { date: '2026-05-01', nav: 1.1 }
+    ]
+  });
+  close(computePeakNav(fund), 1.3, 1e-9, '默认起点=建仓日，1.9 不抬峰');
+  // 手动把起点提前到建仓前 → 1.9 计入峰值
+  const fundEarly = { ...fund, peakStartDate: '2025-01-01' };
+  close(computePeakNav(fundEarly), 1.9, 1e-9, '覆盖起点后早期高点计入');
+  // 建仓日早于净值最早日（历史滚动截断）→ 建仓成交净值被窗口排除（由持久化峰值兜底）
+  const fundTrunc = fundWith([buy('2025-01-01', 2.0, 10000)], {
+    nav: 1.1,
+    navHistory: [
+      { date: '2026-03-01', nav: 1.3 },
+      { date: '2026-05-01', nav: 1.1 }
+    ]
+  });
+  close(computePeakNav(fundTrunc), 1.3, 1e-9, '窗口外建仓净值不抬峰');
+});
+
+test('移动止盈：持久化峰值兜底 navHistory 滚动截断', () => {
+  // 历史高点 1.5 已被滚动截断（本地仅剩 1.3），持久化 fund.peakNav 保留真实峰值
+  const fund = fundWith([buy('2026-01-01', 1, 10000)], {
+    nav: 1.18,
+    peakNav: 1.5,
+    navHistory: [{ date: '2026-10-01', nav: 1.3 }]
+  });
+  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  close(metrics.peakNav, 1.5, 1e-9, '峰值取持久化值');
+  assert.equal(metrics.trailingArmed, true);
+  close(metrics.trailingStopNav, 1.5 * 0.92, 1e-9, '止盈线基于持久化峰值');
 });
 
 test('止损触发状态', () => {
@@ -1100,6 +1160,43 @@ test('回测：样本不足 20 天 → ok:false', () => {
   const result = backtestStrategy(navSeries(Array.from({ length: 10 }, () => 1)), 'NORMAL');
   assert.equal(result.ok, false);
   assert.ok(result.reason.includes('样本不足'));
+});
+
+test('回测：时间段过滤（startDate/endDate 截取样本，自选区间样本不足拒绝）', () => {
+  // 30 天全为 1 的序列（无触发）；截取后 20 天 → 总收益 0、买入持有 0，样本区间反映截取
+  const values = Array.from({ length: 30 }, () => 1);
+  const series = navSeries(values); // 2026-01-01 ~ 2026-01-30
+  const full = backtestStrategy(series, 'NORMAL');
+  assert.equal(full.ok, true);
+  assert.equal(full.sampleSize, 30);
+
+  const sliced = backtestStrategy(series, 'NORMAL', 10000, undefined, {
+    startDate: '2026-01-05',
+    endDate: '2026-01-24'
+  });
+  assert.equal(sliced.ok, true);
+  assert.equal(sliced.sampleSize, 20, '时间段截取后样本数');
+  assert.equal(sliced.startDate, '2026-01-05');
+  assert.equal(sliced.endDate, '2026-01-24');
+  closeTo(sliced.totalReturnPct, 0, 0.01, '平盘序列区间收益');
+  closeTo(sliced.buyHoldReturnPct, 0, 0.01, '平盘序列买入持有');
+
+  // 只传其一也生效：仅 endDate（截取后仍 ≥20 个样本）
+  const endOnly = backtestStrategy(series, 'NORMAL', 10000, undefined, { endDate: '2026-01-25' });
+  assert.equal(endOnly.ok, true);
+  assert.equal(endOnly.sampleSize, 25, '仅 endDate 截取');
+
+  // 区间内样本 < 20 → ok:false，提示语区分时间段
+  const tooShort = backtestStrategy(series, 'NORMAL', 10000, undefined, {
+    startDate: '2026-01-25'
+  });
+  assert.equal(tooShort.ok, false);
+  assert.ok(tooShort.reason.includes('时间段'), '提示所选时间段样本不足');
+
+  // 非法日期字符串 → 忽略过滤，等同全区间
+  const badDate = backtestStrategy(series, 'NORMAL', 10000, undefined, { startDate: 'not-a-date' });
+  assert.equal(badDate.ok, true);
+  assert.equal(badDate.sampleSize, 30);
 });
 
 test('回测：单日急跌破止损线 → 清仓离场，无补仓（补仓只在持仓时执行）', () => {

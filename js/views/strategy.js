@@ -1,39 +1,71 @@
 /**
  * 策略配置页：普通/激进两张可编辑预置卡 + 策略回测卡 + 策略说明。
  */
-import { esc, fmtMoney, fmtPct } from '../ui.js';
+import { esc, fmtMoney, fmtPct, toneClass } from '../ui.js';
 import { STRATEGY_PRESETS, STRATEGY_KEYS } from '../strategy.js';
 import { field } from './shared.js';
 
-/** 策略回测卡模块态（不持久化）：选中的基金 / 方案 / 最近一次结果 */
+/** 策略回测卡模块态（不持久化）：选中的基金 / 方案 / 时间段 / 最近一次结果 */
 let backtestFundId = '';
+let backtestKey = 'NORMAL';
+let backtestRangeKey = 'ALL'; // 'ALL' | 'M3' | 'M6' | 'Y1' | 'CUSTOM'
+let backtestStartDate = '';
+let backtestEndDate = '';
 let backtestResult = null;
+
+const BT_RANGE_LABELS = { ALL: '全部', M3: '近3月', M6: '近半年', Y1: '近1年', CUSTOM: '自选' };
 
 export function setBacktestResult(result) {
   backtestResult = result;
 }
 
-function backtestResultHtml(result) {
-  if (!result || !result.ok) {
-    return `<p class="card-empty">${esc((result && result.reason) || '选择基金与方案后点击运行。')}</p>`;
-  }
-  const c = result.counts;
-  const rows = [
-    ['区间总收益', `${fmtPct(result.totalReturnPct)}<small>（买入持有 ${fmtPct(result.buyHoldReturnPct)}）</small>`],
-    ['最大回撤', fmtPct(result.maxDrawdownPct)],
-    ['投入 → 期末', `¥ ${fmtMoney(result.totalInvested, 0)} → ¥ ${fmtMoney(result.finalMarketValue + result.finalCash, 0)}`],
-    ['触发次数', `止损 ${c.stopLoss} · 止盈 ${c.takeProfit} · 移动止盈 ${c.trailing} · 补仓 ${c.addBuys}（合计 ¥ ${fmtMoney(result.addTotalAmount, 0)}）`]
-  ];
-  return `
-    <ul class="preset-list">
-      ${rows
-        .map(([label, value]) => `<li><span>${label}</span><b>${value}</b></li>`)
-        .join('')}
-    </ul>
-    <p class="card-empty">样本 ${result.sampleSize} 天（${esc(result.startDate.slice(5))} ~ ${esc(result.endDate.slice(5))}），模拟按预设规则自动执行，仅供参考。</p>`;
+/** 运行回测后保持基金/方案选中态（app 层从 DOM 读值后调用） */
+export function setBacktestSelection(fundId, key) {
+  if (typeof fundId === 'string' && fundId) backtestFundId = fundId;
+  if (key === 'NORMAL' || key === 'AGGRESSIVE') backtestKey = key;
 }
 
-/** 策略页「策略回测」卡：限有净值历史的基金 */
+/** 切换时间段（app 层读取当前日期输入后调用，保留已输入的自选日期） */
+export function setBacktestRange(rangeKey, startDate, endDate) {
+  if (BT_RANGE_LABELS[rangeKey]) backtestRangeKey = rangeKey;
+  if (typeof startDate === 'string') backtestStartDate = startDate;
+  if (typeof endDate === 'string') backtestEndDate = endDate;
+}
+
+/** 当前时间段选择（app 层解析过滤参数用） */
+export function getBacktestRange() {
+  return { key: backtestRangeKey, startDate: backtestStartDate, endDate: backtestEndDate };
+}
+
+function backtestResultHtml(result) {
+  if (!result || !result.ok) {
+    return `<p class="card-empty">${esc((result && result.reason) || '选择基金、方案与时间段后点击运行。')}</p>`;
+  }
+  const c = result.counts;
+  const excess = result.totalReturnPct - result.buyHoldReturnPct;
+  return `
+    <div class="bt-summary ${result.totalReturnPct >= 0 ? 'is-up' : 'is-down'}">
+      <div class="bt-main">
+        <span>策略区间收益</span>
+        <b class="num ${toneClass(result.totalReturnPct)}">${fmtPct(result.totalReturnPct, { signed: true })}</b>
+        <small>投入 ¥ ${fmtMoney(result.totalInvested, 0)} → 期末 ¥ ${fmtMoney(result.finalMarketValue + result.finalCash, 0)}</small>
+      </div>
+      <div class="bt-cmp">
+        <div><span>买入持有</span><b class="num">${fmtPct(result.buyHoldReturnPct, { signed: true })}</b></div>
+        <div><span>策略超额</span><b class="num ${toneClass(excess)}">${fmtPct(excess, { signed: true })}</b></div>
+        <div><span>最大回撤</span><b class="num">${fmtPct(result.maxDrawdownPct)}</b></div>
+      </div>
+    </div>
+    <div class="bt-triggers">
+      <span>止损 <b>${c.stopLoss}</b></span>
+      <span>止盈 <b>${c.takeProfit}</b></span>
+      <span>移动止盈 <b>${c.trailing}</b></span>
+      <span>补仓 <b>${c.addBuys}</b> 次 · ¥ ${fmtMoney(result.addTotalAmount, 0)}</span>
+    </div>
+    <p class="hint">样本 ${result.sampleSize} 天（${esc(result.startDate)} ~ ${esc(result.endDate)}）</p>`;
+}
+
+/** 策略页「策略回测」卡：限有净值历史的基金；基金/方案/时间段选择持久化（不因运行或重渲染重置） */
 function backtestCardHtml(funds) {
   const eligible = (funds || []).filter((f) => Array.isArray(f.navHistory) && f.navHistory.length >= 5);
   if (eligible.length === 0) {
@@ -43,27 +75,45 @@ function backtestCardHtml(funds) {
         <p class="card-empty">暂无基金有净值历史（进入持仓页刷新净值后积累，≥5 条可选）。</p>
       </section>`;
   }
-  if (!backtestFundId || !eligible.some((f) => f.id === backtestFundId)) {
-    backtestFundId = eligible[0].id;
-  }
+  const selected = eligible.find((f) => f.id === backtestFundId) || eligible[0];
+  backtestFundId = selected.id;
   const options = eligible
     .map(
       (f) =>
-        `<option value="${esc(f.id)}" ${f.id === backtestFundId ? 'selected' : ''}>${esc(f.name || f.code)}</option>`
+        `<option value="${esc(f.id)}" ${f.id === selected.id ? 'selected' : ''}>${esc(f.name || f.code)}</option>`
     )
     .join('');
   const keyOptions = ['NORMAL', 'AGGRESSIVE']
     .map(
       (key) =>
-        `<option value="${key}" ${key === 'NORMAL' ? 'selected' : ''}>${key === 'AGGRESSIVE' ? '激进方案' : '普通方案'}</option>`
+        `<option value="${key}" ${key === backtestKey ? 'selected' : ''}>${key === 'AGGRESSIVE' ? '激进方案' : '普通方案'}</option>`
     )
     .join('');
+  // 自选日期上下限 = 当前选中基金本地净值记录范围
+  const navDates = (selected.navHistory || []).map((p) => String(p && p.date || '')).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  const minDate = navDates[0] || '';
+  const maxDate = navDates[navDates.length - 1] || '';
   return `
     <section class="card notes">
       <h2 class="card-title">策略回测</h2>
       <div class="backtest-controls">
-        <select name="backtestFund" aria-label="回测基金">${options}</select>
-        <select name="backtestKey" aria-label="回测方案">${keyOptions}</select>
+        <div class="bt-selects">
+          <select name="backtestFund" aria-label="回测基金">${options}</select>
+          <select name="backtestKey" aria-label="回测方案">${keyOptions}</select>
+        </div>
+        <div class="chip-row" data-action-group="bt-range">
+          ${Object.keys(BT_RANGE_LABELS)
+            .map(
+              (k) =>
+                `<button type="button" class="chip-option tone-accent${k === backtestRangeKey ? ' is-on' : ''}"
+                  data-action="pick-backtest-range" data-range="${k}">${BT_RANGE_LABELS[k]}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="bt-range-dates" data-bt-panel="dates" ${backtestRangeKey === 'CUSTOM' ? '' : 'hidden'}>
+          ${field({ label: '开始日期', name: 'btStartDate', type: 'date', inputmode: 'none', value: backtestStartDate, min: minDate, max: maxDate })}
+          ${field({ label: '结束日期', name: 'btEndDate', type: 'date', inputmode: 'none', value: backtestEndDate, min: minDate, max: maxDate })}
+        </div>
         <button class="btn secondary" type="button" data-action="run-backtest">运行回测</button>
       </div>
       <div id="backtest-result">${backtestResultHtml(backtestResult)}</div>

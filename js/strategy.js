@@ -357,6 +357,54 @@ export function computePosition(trades = []) {
   };
 }
 
+/**
+ * 移动止盈峰值统计开始时间（纯函数）。
+ * - 用户覆盖 fund.peakStartDate（合法 YYYY-MM-DD）优先
+ * - 默认 = max(建仓日, 本地净值历史最早日)（建仓日 = 最早一笔非 pending 买入成交日，含定投起始日）
+ * - 两者皆缺 → ''（不限制窗口，统计全部历史）
+ */
+export function resolvePeakStartDate(fund) {
+  if (fund && typeof fund.peakStartDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fund.peakStartDate)) {
+    return fund.peakStartDate;
+  }
+  const buys = ((fund && fund.trades) || [])
+    .filter((t) => t && t.type === 'BUY' && !t.pending)
+    .map((t) => String(t.date || ''));
+  const sipStart = fund && fund.sip && fund.sip.enabled ? String(fund.sip.startDate || '') : '';
+  // 本地净值历史最早日（不假设 navHistory 已升序，reduce 取最小合法日期）
+  const history = Array.isArray(fund && fund.navHistory) ? fund.navHistory : [];
+  const earliestNav = history.reduce((min, item) => {
+    const d = String((item && item.date) || '');
+    return /^\d{4}-\d{2}-\d{2}$/.test(d) && (!min || d < min) ? d : min;
+  }, '');
+  const candidates = [...buys, sipStart, earliestNav]
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .sort();
+  return candidates.length ? candidates[candidates.length - 1] : '';
+}
+
+/**
+ * 统计窗口内峰值净值（纯函数，不含持久化峰值合并）：
+ * 当前净值 + 窗口内历史净值 + 窗口内买入成交净值（含定投合成单）。
+ * navHistory 滚动截断（365 条）后窗口外的早期高点不可得，由持久化 fund.peakNav 兜底。
+ */
+export function computePeakNav(fund) {
+  const start = resolvePeakStartDate(fund);
+  const nav = num(fund && fund.nav);
+  const history = Array.isArray(fund && fund.navHistory) ? fund.navHistory : [];
+  const sipTrade = sipSyntheticTrade(fund && fund.sip);
+  const buys = ((fund && fund.trades) || [])
+    .filter((t) => t && t.type === 'BUY' && !t.pending)
+    .concat(sipTrade ? [sipTrade] : []);
+  const inWindow = (date) =>
+    !start || !/^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) || String(date) >= start;
+  return Math.max(
+    nav,
+    ...history.filter((item) => num(item && item.nav) > 0 && inWindow(item && item.date)).map((item) => num(item.nav)),
+    ...buys.filter((t) => inWindow(t.date)).map((t) => num(t.nav))
+  );
+}
+
 export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
   const assetKind = fundAssetKind(fund);
   // v1.18 起债券/黄金/海外权益基金不适用分档策略，strategy 强制 null（status 恒 'none'）
@@ -405,11 +453,9 @@ export function computeFundMetrics(fund, defaultStrategy, customStrategies) {
   const todayPnl = prevNav > EPS && nav > EPS ? (nav - prevNav) * settledShares : 0;
   const todayBase = prevNav > EPS ? prevNav * settledShares : 0;
 
-  const peakNav = Math.max(
-    nav,
-    ...history.map((item) => num(item.nav)),
-    ...(fund.trades || []).filter((t) => t.type !== 'SELL').map((t) => num(t.nav))
-  );
+  // 移动止盈峰值：统计开始时间（用户覆盖或默认 max(建仓日, 本地净值最早日)）之后的最高净值；
+  // 持久化 fund.peakNav 兜底（navHistory 滚动截断后不丢真实峰值；统计窗口变更时由 app 层重算）。
+  const peakNav = Math.max(computePeakNav(fund), num(fund.peakNav));
 
   const tiers = strategy
     ? strategy.addTiers.map((tier, index) => ({
@@ -1038,15 +1084,21 @@ export function parseBatchText(text) {
  *   止盈（每周期按 takeProfitSellRatio% 卖份额，净值回落至止盈线下方重置）；
  *   补仓（未执行档位 nav ≤ anchor×(1−dropPct) → 买入 tier.amount，成本换锚）
  * - maxDrawdown 基于「市值+现金」账户总权益曲线
+ * - range 可选时间段过滤：{ startDate, endDate }（YYYY-MM-DD，可只传其一），截取后样本 < 20 → ok:false
  * 有效样本（nav>0）< 20 → { ok:false, reason }；纯函数，脏数据过滤不抛错。
  */
-export function backtestStrategy(navHistory, strategyKey, initialAmount = 10000, customStrategies) {
+export function backtestStrategy(navHistory, strategyKey, initialAmount = 10000, customStrategies, range = null) {
   const strategy = resolveStrategyByKey(strategyKey, null, customStrategies) || mergeStrategyWithPreset(strategyKey, null);
-  const series = (Array.isArray(navHistory) ? navHistory : [])
+  let series = (Array.isArray(navHistory) ? navHistory : [])
     .map((p) => ({ date: String((p && p.date) || ''), nav: Number(p && p.nav) }))
     .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(p.nav) && p.nav > 0);
+  // 时间段过滤（升序序列，按字符串日期比较即可）：startDate/endDate 任一合法即生效
+  const startDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.startDate || '')) ? String(range.startDate) : '';
+  const endDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.endDate || '')) ? String(range.endDate) : '';
+  if (startDate) series = series.filter((p) => p.date >= startDate);
+  if (endDate) series = series.filter((p) => p.date <= endDate);
   if (series.length < 20) {
-    return { ok: false, reason: '净值样本不足 20 天，暂无法回测' };
+    return { ok: false, reason: startDate || endDate ? '所选时间段内净值样本不足 20 天，暂无法回测' : '净值样本不足 20 天，暂无法回测' };
   }
 
   const firstNav = series[0].nav;

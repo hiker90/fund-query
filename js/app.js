@@ -4,6 +4,7 @@ import {
   classifyAssetClass,
   cloneStrategyPreset,
   computeFundMetrics,
+  computePeakNav,
   computeSipTrades,
   fundAssetKind,
   computeValuationLevel,
@@ -12,6 +13,7 @@ import {
   navChartPoints,
   num,
   parseBatchText,
+  resolvePeakStartDate,
   resolveStrategyByKey,
   resolveTradeNav,
   resolveWatchBaseNav,
@@ -228,6 +230,9 @@ async function backfillFundHistory(fund) {
     const before = history.length;
     fund.navHistory = mergeNavHistory(fund.navHistory, fetched);
     if (fund.navHistory.length > before) {
+      // 回填补齐早期净值后重算峰值（只抬不降：截断丢失的真实高点可被找回）
+      const recomputedPeak = computePeakNav(fund);
+      if (recomputedPeak > num(fund.peakNav)) fund.peakNav = recomputedPeak;
       settleFundPending(fund); // 回填可能覆盖暂存交易对应日期 → 顺带结算
       return true;
     }
@@ -436,6 +441,15 @@ function normalizeTierState(fund) {
   fund.tierState = Array.from({ length: tiers }, (_, index) => Boolean(current[index]));
 }
 
+/** 单调抬升持久化峰值：仅统计开始时间（用户覆盖或默认 max(建仓日, 本地净值最早日)）之后的净值计入 */
+function raisePeak(fund, navValue, dateStr) {
+  const value = num(navValue);
+  if (!(value > 0)) return;
+  const start = resolvePeakStartDate(fund);
+  if (start && dateStr && String(dateStr) < start) return;
+  if (value > num(fund.peakNav)) fund.peakNav = value;
+}
+
 /** 结算某基金的暂存交易（净值到达后按当日净值确认）；返回结算笔数 */
 function settleFundPending(fund) {
   const { trades, settledCount } = settlePendingTrades(fund);
@@ -449,6 +463,7 @@ function applyQuote(fund, quote) {
   fund.nav = quote.nav;
   fund.navDate = quote.navDate || fund.navDate;
   fund.navUpdatedAt = Date.now();
+  raisePeak(fund, quote.nav, fund.navDate); // 持久化峰值单调抬升
 
   const history = Array.isArray(fund.navHistory) ? fund.navHistory : [];
   const existing = history.findIndex((item) => item.date === fund.navDate);
@@ -623,6 +638,84 @@ function clearTarget(fundId) {
   persist();
   render();
   toast('已清除目标净值', 'success');
+}
+
+/** 峰值统计起点：打开设置 sheet / 保存（限本地最早净值日之后）/ 恢复默认 */
+function openPeak(fundId) {
+  const fund = getFund(fundId);
+  if (!fund) return;
+  const earliest = Array.isArray(fund.navHistory) && fund.navHistory.length ? fund.navHistory[0].date : '';
+  showSheet(
+    views.peakSheet(fund, {
+      effectiveStart: resolvePeakStartDate(fund),
+      minDate: earliest
+    })
+  );
+}
+
+function handlePeak(form) {
+  const fund = getFund(form.dataset.fund);
+  if (!fund) return;
+  const dateStr = String(form.elements.peakStartDate.value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    toast('请选择有效的开始日期', 'error');
+    return;
+  }
+  // 可选时间仅限本地净值存储最早的时间之后（含当日），与 date input 的 min 一致
+  const earliest = Array.isArray(fund.navHistory) && fund.navHistory.length ? String(fund.navHistory[0].date) : '';
+  if (earliest && dateStr < earliest) {
+    toast(`开始日期不能早于本地最早净值日 ${earliest}`, 'error');
+    return;
+  }
+  fund.peakStartDate = dateStr;
+  // 统计窗口变更：按新窗口重算持久化峰值（旧窗口积累的峰值不再沿用）
+  fund.peakNav = computePeakNav(fund);
+  persist();
+  hideSheet();
+  render();
+  toast(`峰值统计起点已设为 ${dateStr}`, 'success');
+}
+
+function clearPeak(fundId) {
+  const fund = getFund(fundId);
+  if (!fund || !fund.peakStartDate) return;
+  fund.peakStartDate = '';
+  fund.peakNav = computePeakNav(fund);
+  persist();
+  render();
+  toast('已恢复默认峰值统计起点', 'success');
+}
+
+/** 本地日期 N 天前（YYYY-MM-DD） */
+function daysAgoISO(days) {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+/** 回测时间段解析：ALL → null（不过滤）；预设 → N 天前起点；自选 → 读日期输入并校验 */
+function resolveBacktestRange() {
+  const { key } = views.getBacktestRange();
+  if (key === 'ALL') return null;
+  if (key === 'CUSTOM') {
+    const startInput = document.querySelector('input[name="btStartDate"]');
+    const endInput = document.querySelector('input[name="btEndDate"]');
+    const startDate = startInput ? String(startInput.value || '').trim() : '';
+    const endDate = endInput ? String(endInput.value || '').trim() : '';
+    if ((startDate && !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) || (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate))) {
+      toast('自选日期无效，请检查后重试', 'error');
+      return null;
+    }
+    if (startDate && endDate && startDate > endDate) {
+      toast('开始日期不能晚于结束日期', 'error');
+      return null;
+    }
+    return { startDate, endDate };
+  }
+  const days = { M3: 90, M6: 180, Y1: 365 }[key] || 0;
+  return days ? { startDate: daysAgoISO(days), endDate: '' } : null;
 }
 
 /** 观察基准：打开设置 sheet / 保存（解析所选日期净值）/ 清除 */
@@ -898,6 +991,7 @@ async function confirmBatchImport() {
       } else {
         noNavCodes.push(row.code);
       }
+      raisePeak(fund, nav, navDate); // 导入时即初始化持久化峰值
       newFunds.push(fund);
     }
 
@@ -1057,6 +1151,7 @@ function handleAddFund(form) {
     });
   }
 
+  raisePeak(fund, nav, navDate || buyDate); // 添加时即初始化持久化峰值
   state.funds.push(fund);
   persist();
   hideSheet();
@@ -1318,6 +1413,7 @@ function handleManualNav(form) {
   fund.nav = nav;
   fund.navDate = navDate;
   fund.navUpdatedAt = Date.now();
+  raisePeak(fund, nav, navDate); // 持久化峰值单调抬升
   const history = Array.isArray(fund.navHistory) ? fund.navHistory : [];
   const index = history.findIndex((item) => item.date === navDate);
   if (index >= 0) history[index] = { date: navDate, nav };
@@ -1653,13 +1749,35 @@ document.addEventListener('click', (event) => {
     case 'run-backtest': {
       const fundSelect = document.querySelector('select[name="backtestFund"]');
       const keySelect = document.querySelector('select[name="backtestKey"]');
-      const fund = getFund(fundSelect && fundSelect.value);
+      const fundId = fundSelect ? fundSelect.value : '';
+      const fund = getFund(fundId);
+      const key = keySelect && keySelect.value === 'AGGRESSIVE' ? 'AGGRESSIVE' : 'NORMAL';
+      const range = resolveBacktestRange();
+      if (range === null) break; // 自选时间段校验失败，已 toast
+      // 持久化选择：运行后重渲染不重置基金/方案/时间段
+      views.setBacktestSelection(fundId, key);
       views.setBacktestResult(
         fund
-          ? backtestStrategy(fund.navHistory, keySelect ? keySelect.value : null, 10000, state.settings.strategies)
+          ? backtestStrategy(fund.navHistory, key, 10000, state.settings.strategies, range)
           : { ok: false, reason: '未找到基金，请重新选择' }
       );
       render();
+      break;
+    }
+    case 'pick-backtest-range': {
+      const rangeKey = target.dataset.range;
+      const startInput = document.querySelector('input[name="btStartDate"]');
+      const endInput = document.querySelector('input[name="btEndDate"]');
+      views.setBacktestRange(rangeKey, startInput ? startInput.value : '', endInput ? endInput.value : '');
+      // 纯视觉切换（不经 render，避免丢失未运行的选项与输入）
+      const group = target.closest('[data-action-group="bt-range"]');
+      if (group) {
+        group.querySelectorAll('.chip-option').forEach((el) => {
+          el.classList.toggle('is-on', el === target);
+        });
+      }
+      const panel = document.querySelector('[data-bt-panel="dates"]');
+      if (panel) panel.hidden = rangeKey !== 'CUSTOM';
       break;
     }
     case 'lookup-fund':
@@ -1761,6 +1879,12 @@ document.addEventListener('click', (event) => {
     case 'clear-watch':
       clearWatch(target.dataset.fund);
       break;
+    case 'open-peak':
+      openPeak(target.dataset.fund);
+      break;
+    case 'clear-peak':
+      clearPeak(target.dataset.fund);
+      break;
     case 'pick-sip-weekday': {
       sipWeekdayDraft = Number(target.dataset.day) || 1;
       const group = target.closest('[data-action-group="sip-weekday"]');
@@ -1846,6 +1970,9 @@ document.addEventListener('submit', (event) => {
       break;
     case 'save-target':
       handleTarget(form);
+      break;
+    case 'save-peak':
+      handlePeak(form);
       break;
     case 'save-watch':
       handleWatch(form);

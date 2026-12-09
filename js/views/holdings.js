@@ -11,7 +11,7 @@ import {
   num,
   toneClass
 } from '../ui.js';
-import { computePeriodReturn, computePeriodWeightedReturn, resolvePeriodStartDate, summarizeAttention } from '../strategy.js';
+import { computeFundTargets, computePeriodReturn, computePeriodWeightedReturn, resolvePeriodStartDate, summarizeAttention } from '../strategy.js';
 import {
   STATUS_META,
   statusMeta,
@@ -144,6 +144,19 @@ function estimateHtml(est) {
     </div>`;
 }
 
+/** 目标净值偏差行（未设置目标不渲染；口径与详情页「目标与观察」卡一致） */
+function targetDeviationHtml(fund) {
+  const t = computeFundTargets(fund);
+  if (!(t.targetNav > 0)) return '';
+  const gapLabel = t.targetGapPct >= 0 ? '还需上涨' : '已超目标';
+  const gapPct = t.targetGapPct >= 0 ? t.targetGapPct : t.targetOvershootPct;
+  return `
+    <div class="fund-target">
+      <span>目标 ${fmtNav(t.targetNav)}${t.targetDate ? ` <small>${esc(t.targetDate)}</small>` : ''}</span>
+      <b class="num ${toneClass(gapPct)}">${esc(gapLabel)} ${fmtPct(gapPct, { signed: true })}</b>
+    </div>`;
+}
+
 function fundCard(metrics, valuation = null, macro = null, periodRet = null, estimate = null) {
   const { fund } = metrics;
   const hasPosition = metrics.avgCost > 0;
@@ -189,6 +202,7 @@ function fundCard(metrics, valuation = null, macro = null, periodRet = null, est
             </div>`
           : ''
       }
+      ${targetDeviationHtml(fund)}
       ${ruleTrack(metrics)}
       ${
         ASSET_KIND_LABELS[metrics.assetKind]

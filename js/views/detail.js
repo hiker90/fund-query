@@ -17,6 +17,7 @@ import {
   computeMacroAdvice,
   navChartPoints,
   NAV_CHART_GEO,
+  resolvePeakStartDate,
   SIP_WEEKDAYS,
   simulateAdd
 } from '../strategy.js';
@@ -337,6 +338,51 @@ export function watchSheet(fund) {
   };
 }
 
+/** 详情页「移动止盈峰值」卡：统计起点（默认/手动）+ 当前峰值与移动止盈线 */
+function peakCard(metrics) {
+  const { fund } = metrics;
+  if (!metrics.strategy) return ''; // 无策略基金无移动止盈，不显示
+  const isOverride = typeof fund.peakStartDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fund.peakStartDate);
+  const startLabel = isOverride
+    ? `${esc(fund.peakStartDate)}（手动）`
+    : `${esc(resolvePeakStartDate(fund) || '全部历史')}（默认）`;
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">移动止盈峰值</h2>
+          <p class="card-sub">峰值取统计开始时间以来的最高净值</p>
+        </div>
+      </div>
+      <div class="sip-summary">
+        <div><span>统计开始</span><b>${startLabel}</b></div>
+        <div><span>峰值净值</span><b class="num">${metrics.peakNav > 0 ? fmtNav(metrics.peakNav) : '—'}</b></div>
+        <div><span>移动止盈线</span><b class="num">${metrics.trailingStopNav > 0 ? fmtNav(metrics.trailingStopNav) : '—'}</b></div>
+        <div><span>回撤触发</span><b class="num">${metrics.trailingArmed ? `峰值回撤 ${metrics.strategy.trailingStopPct}%` : '未武装'}</b></div>
+      </div>
+      <div class="button-grid">
+        <button class="btn ghost" type="button" data-action="open-peak" data-fund="${esc(fund.id)}">修改统计起点</button>
+      </div>
+    </section>`;
+}
+
+/** 峰值统计起点设置 sheet：选日期，仅限本地净值记录最早日期之后 */
+export function peakSheet(fund, { effectiveStart = '', minDate = '' } = {}) {
+  const isOverride = typeof fund.peakStartDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fund.peakStartDate);
+  return {
+    title: '峰值统计起点',
+    subtitle: `${fund.name || fund.code} · 移动止盈峰值自此日起统计`,
+    body: `
+      <form class="form" data-form="save-peak" data-fund="${esc(fund.id)}">
+        <p class="hint">默认取「建仓日」与「本地净值记录最早日期」中较晚者（当前 ${esc(effectiveStart || '全部历史')}）。可手动选择其他起点覆盖默认，仅限本地净值记录最早日期（${esc(minDate || '暂无记录')}）之后。修改起点会按新窗口重算峰值。</p>
+        ${field({ label: '统计开始日期', name: 'peakStartDate', type: 'date', inputmode: 'none', value: fund.peakStartDate || '', min: minDate })}
+        <button class="btn primary block" type="submit">保存统计起点</button>
+      </form>
+      ${isOverride ? `<button class="btn ghost block" type="button" data-action="clear-peak" data-fund="${esc(fund.id)}">恢复默认起点</button>` : ''}`,
+    tall: false
+  };
+}
+
 /** 详情页定投计划卡 */
 function sipCard(metrics) {
   const { fund } = metrics;
@@ -578,6 +624,7 @@ export function detailPage(metrics, macro = null) {
 
       ${navChartCard(fund)}
       ${targetsCard(metrics)}
+      ${peakCard(metrics)}
       ${sipCard(metrics)}
       ${ASSET_KIND_LABELS[metrics.assetKind] ? macroAdviceCard(metrics, macro) : ruleLadder(metrics)}
       ${tiersCard(metrics)}

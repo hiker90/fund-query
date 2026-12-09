@@ -683,6 +683,137 @@ a {
   margin: 12px 0;
 }
 
+/* 回测：双列选择（基金 + 方案） */
+.bt-selects {
+  display: flex;
+  gap: 10px;
+}
+
+.bt-selects select {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 回测：自选时间段日期输入（双列）；hidden 属性不被 flex 覆盖 */
+.bt-range-dates {
+  display: flex;
+  gap: 10px;
+}
+
+.bt-range-dates[hidden] {
+  display: none;
+}
+
+.bt-range-dates .field {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+/* 回测结果：左色条汇总块（大数字 + 对照列） */
+.bt-summary {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  padding: 12px 14px;
+  background: var(--card-2);
+  border-radius: var(--radius-sm);
+  position: relative;
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.bt-summary::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--fill-strong);
+}
+
+.bt-summary.is-up::before {
+  background: var(--up);
+}
+
+.bt-summary.is-down::before {
+  background: var(--down);
+}
+
+.bt-main {
+  flex: 1.2;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  justify-content: center;
+}
+
+.bt-main span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.bt-main b {
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+.bt-main small {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.bt-cmp {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  justify-content: center;
+  border-left: 1px solid var(--line);
+  padding-left: 14px;
+}
+
+.bt-cmp > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.bt-cmp span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.bt-cmp b {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* 回测结果：触发次数行 */
+.bt-triggers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 12px;
+  background: var(--card-2);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.bt-triggers b {
+  font-weight: 800;
+  color: var(--text);
+}
+
+/* 回测结果底部说明 */
+#backtest-result .hint {
+  margin-top: 10px;
+}
+
 .spark polyline {
   fill: none;
   stroke-width: 1.5;
@@ -1537,7 +1668,8 @@ a {
 }
 
 .field input,
-.field select {
+.field select,
+.bt-selects select {
   width: 100%;
   height: 46px;
   padding: 0 13px;
@@ -2577,6 +2709,29 @@ a {
 .fund-period b {
   font-size: 16px;
   font-weight: 800;
+}
+
+/* 持仓卡片：目标净值偏差行（轻量一行，未设置目标不渲染） */
+.fund-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.fund-target small {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 11px;
+}
+
+.fund-target b {
+  font-size: 13px;
+  font-weight: 700;
 }
 
 /* 详情页：近一月净值走势卡 */
