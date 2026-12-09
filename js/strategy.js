@@ -1146,6 +1146,7 @@ export function backtestStrategy(navHistory, strategyKey, initialAmount = 10000,
 
 /**
  * 目标净值与观察基准（详情页「目标与观察」卡，纯函数）：
+ * - 目标净值来自 targetBase（所选日期解析出的 {date, nav}）；旧数据仅有手输 targetNav 时回退（无日期）
  * - targetGapPct：距离目标净值的百分比差距 = (targetNav / 当前净值 − 1) × 100，
  *   正 = 目标在上方（还需上涨），负 = 当前已超过目标
  * - watchChangePct：当前净值相对观察基准的涨跌 = (当前净值 / 基准净值 − 1) × 100
@@ -1153,12 +1154,20 @@ export function backtestStrategy(navHistory, strategyKey, initialAmount = 10000,
  */
 export function computeFundTargets(fund) {
   const nav = num(fund && fund.nav);
-  const targetNav = num(fund && fund.targetNav);
+  // 目标：优先按日期解析的 targetBase，旧版手输 targetNav 回退（无日期）
+  const tBase = fund && fund.targetBase && typeof fund.targetBase === 'object' ? fund.targetBase : null;
+  const tBaseNav = num(tBase && tBase.nav);
+  const tBaseDate = tBase && typeof tBase.date === 'string' ? tBase.date : '';
+  const legacyNav = num(fund && fund.targetNav);
+  const targetNav = tBaseNav > EPS ? tBaseNav : legacyNav > EPS ? legacyNav : 0;
+  const targetDate =
+    tBaseNav > EPS && /^\d{4}-\d{2}-\d{2}$/.test(tBaseDate) ? tBaseDate : '';
   const base = fund && fund.watchBase && typeof fund.watchBase === 'object' ? fund.watchBase : null;
   const baseNav = num(base && base.nav);
   const baseDate = base && typeof base.date === 'string' ? base.date : '';
   return {
     targetNav: targetNav > EPS ? targetNav : 0,
+    targetDate,
     // 距离目标（相对当前净值）：正 = 目标在上方还需上涨，负 = 已超过
     targetGapPct: targetNav > EPS && nav > EPS ? (targetNav / nav - 1) * 100 : null,
     // 已超目标的幅度（相对目标净值）：仅 nav > targetNav 时有意义，否则 null
@@ -1192,6 +1201,82 @@ export function resolveWatchBaseNav(fund, dateStr) {
   if (hit) return { date: String(hit.date), nav: num(hit.nav) };
   if (fund.navDate === date && num(fund.nav) > EPS) return { date, nav: num(fund.nav) };
   return null;
+}
+
+/** 持仓区间收益预置：key → 往回天数（自选日期不走此表） */
+export const PERIOD_PRESETS = Object.freeze({ W1: 7, M1: 30, M3: 90 });
+
+/**
+ * 区间起始日解析（纯函数）：
+ * - 预设 key（'W1'|'M1'|'M3'）→ N 天前的 ISO 日期
+ * - 已是 YYYY-MM-DD（自选日期）→ 原样返回
+ * - 非法 → ''（不启用区间）
+ */
+export function resolvePeriodStartDate(key) {
+  if (typeof key === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(key)) return key;
+  const days = PERIOD_PRESETS[key];
+  if (!days) return '';
+  return new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+}
+
+/**
+ * 区间收益率（持仓页，纯函数）：从起始日（或其之前最近有记录交易日）净值
+ * 到当前净值的涨跌幅 = (nav / baseNav − 1) × 100（净值口径，与持仓份额无关）。
+ * 复用 resolveWatchBaseNav：起始日早于本地记录 / 晚于最新净值日 / 净值无效 → null。
+ */
+export function computePeriodReturn(fund, startDate) {
+  const start = resolvePeriodStartDate(startDate);
+  if (!start) return null;
+  const base = resolveWatchBaseNav(fund, start);
+  const nav = num(fund && fund.nav);
+  if (!base || !(nav > EPS)) return null;
+  return { startDate: base.date, baseNav: base.nav, nav, pct: (nav / base.nav - 1) * 100 };
+}
+
+/**
+ * 区间收益持仓加权汇总（纯函数）：entries = [{ shares, nav, baseNav }]
+ * → { gain, base, pct }；gain = Σ shares×(nav−baseNav)，pct = gain / base × 100。
+ * shares/nav/baseNav 非正的条目跳过；无有效条目返回 null（不渲染）。
+ */
+export function computePeriodWeightedReturn(entries) {
+  let gain = 0;
+  let base = 0;
+  let valid = false;
+  for (const e of Array.isArray(entries) ? entries : []) {
+    const shares = num(e && e.shares);
+    const nav = num(e && e.nav);
+    const baseNav = num(e && e.baseNav);
+    if (!(shares > EPS) || !(nav > EPS) || !(baseNav > EPS)) continue;
+    valid = true;
+    base += shares * baseNav;
+    gain += shares * (nav - baseNav);
+  }
+  if (!valid || !(base > EPS)) return null;
+  return { gain, base, pct: (gain / base) * 100 };
+}
+
+/**
+ * 历史净值回填合并（纯函数）：把接口回填的净值点并入本地 navHistory。
+ * - 按 date 去重（同日 incoming 优先——接口净值视为权威），升序排序
+ * - keep 上限截断（默认 365 条，与刷新覆盖口径一致）
+ * - 非法点（日期格式错误 / 净值 ≤ 0）直接丢弃
+ */
+export function mergeNavHistory(existing, incoming, { keep = 365 } = {}) {
+  const map = new Map();
+  for (const item of Array.isArray(existing) ? existing : []) {
+    const date = String((item && item.date) || '');
+    const nav = num(item && item.nav);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date) && nav > 0) map.set(date, nav);
+  }
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    const date = String((item && item.date) || '');
+    const nav = num(item && item.nav);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date) && nav > 0) map.set(date, nav);
+  }
+  const merged = Array.from(map.entries())
+    .map(([date, nav]) => ({ date, nav }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  return keep > 0 ? merged.slice(-keep) : merged;
 }
 
 /**

@@ -4,9 +4,10 @@ import {
   classifyAssetClass,
   cloneStrategyPreset,
   computeFundMetrics,
+  computeSipTrades,
   fundAssetKind,
   computeValuationLevel,
-  computeSipTrades,
+  mergeNavHistory,
   navChartHit,
   navChartPoints,
   num,
@@ -19,7 +20,7 @@ import {
   STRATEGY_KEYS,
   todayISO as strategyTodayISO
 } from './strategy.js';
-import { fetchQuotes, fetchFundBasicInfo, isFundCode } from './quote.js';
+import { fetchQuotes, fetchFundBasicInfo, fetchNavHistory, fetchIntradayEstimates, isFundCode } from './quote.js';
 import { fetchMacroData, fetchKlineClose } from './macro.js';
 import * as views from './views.js';
 import {
@@ -48,8 +49,12 @@ const holdingsFilterState = {
   categories: new Set()     // category name 字符串；空字符串=未分类
 };
 /** 持仓页排序：维度 key + 升降序 */
-let holdingsSortBy = 'status'; // 'status' | 'marketValue' | 'holdingPnlPct' | 'assetClass' | 'category'
+let holdingsSortBy = 'status'; // 'status' | 'marketValue' | 'holdingPnlPct' | 'periodReturn' | 'assetClass' | 'category'
 let holdingsSortDir = 'asc';   // 'asc' | 'desc'
+
+// 持仓页区间收益：null = 未启用；key ∈ 'W1'|'M1'|'M3'|'CUSTOM'（UI 临时状态，不持久化）
+let holdingsPeriodKey = null;
+let holdingsPeriodDate = '';
 
 // 持仓页按需拉取：进入路由时自动拉一次，5 分钟内不重复（无定时器轮询）
 let lastAutoFetchAt = 0;
@@ -185,7 +190,7 @@ async function loadValuations() {
         fetchedAt: Date.now()
       });
     }
-    if (classificationChanged) store.save(state); // 自动归类有变化时持久化（渲染统一走末尾）
+    if (classificationChanged) persist(); // 自动归类有变化时持久化（渲染统一走末尾）
   } finally {
     valuationLoading = false;
   }
@@ -205,8 +210,95 @@ function buildValuationMap() {
   return map;
 }
 
-async function loadMacro({ force = false } = {}) {
-  if (macroLoading) return;
+// ===== 历史净值回填 =====
+// 目标：约 1 年交易日（≈250 点）；本次会话每只基金只尝试一次（失败也记，避免反复请求）。
+// 回填解除移动止盈峰值 / 区间收益 / 走势触摸 / 观察基准对本地净值快照积累的依赖。
+const NAV_HISTORY_TARGET = 250;
+const backfillTried = new Set();
+
+/** 回填单只基金历史净值：接口成功且合并后有新增 → 返回 true（不落库，由调用方统一保存） */
+async function backfillFundHistory(fund) {
+  if (backfillTried.has(fund.code)) return false;
+  backfillTried.add(fund.code);
+  const history = Array.isArray(fund.navHistory) ? fund.navHistory : [];
+  if (history.length >= NAV_HISTORY_TARGET) return false;
+  try {
+    const fetched = await fetchNavHistory(fund.code, { days: 365 });
+    if (!fetched.length) return false;
+    const before = history.length;
+    fund.navHistory = mergeNavHistory(fund.navHistory, fetched);
+    if (fund.navHistory.length > before) {
+      settleFundPending(fund); // 回填可能覆盖暂存交易对应日期 → 顺带结算
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** 批量回填：全部并行，任一有新增则保存一次并重渲染 + 提示 */
+async function backfillAllHistories(funds) {
+  const targets = (funds || []).filter(
+    (fund) => (Array.isArray(fund.navHistory) ? fund.navHistory.length : 0) < NAV_HISTORY_TARGET
+  );
+  if (targets.length === 0) return;
+  const results = await Promise.all(targets.map(backfillFundHistory));
+  const filled = results.filter(Boolean).length;
+  if (filled > 0) {
+    persist();
+    render();
+    toast(`已回填 ${filled} 只基金的历史净值（约 1 年）`, 'success');
+  }
+}
+
+// ===== 盘中估值（fundgz JSONP）=====
+// 内存缓存 5 分钟（禁止写 localStorage）；仅保留当日估值（gztime 非当日视为过期）。
+const estimateCache = new Map(); // code → { est, fetchedAt }；est 为 null 表示近期无有效估值
+const ESTIMATE_TTL_MS = 5 * 60 * 1000;
+let estimatesLoading = false;
+let estimatesMap = new Map(); // 渲染快照：code → est
+
+function buildEstimateMap() {
+  const map = new Map();
+  const now = Date.now();
+  for (const fund of state.funds) {
+    const cached = estimateCache.get(fund.code);
+    if (cached && cached.est && now - cached.fetchedAt < ESTIMATE_TTL_MS) {
+      map.set(fund.code, cached.est);
+    }
+  }
+  return map;
+}
+
+async function loadEstimates() {
+  if (estimatesLoading || state.funds.length === 0) return;
+  const now = Date.now();
+  const stale = state.funds.filter((fund) => {
+    const cached = estimateCache.get(fund.code);
+    return !cached || now - cached.fetchedAt >= ESTIMATE_TTL_MS;
+  });
+  if (stale.length > 0) {
+    estimatesLoading = true;
+    try {
+      const fetched = await fetchIntradayEstimates(stale.map((fund) => fund.code));
+      const today = todayISO();
+      for (const fund of state.funds) {
+        const est = fetched.get(fund.code);
+        estimateCache.set(fund.code, {
+          est: est && String(est.gztime).startsWith(today) ? est : null,
+          fetchedAt: now
+        });
+      }
+    } finally {
+      estimatesLoading = false;
+    }
+  }
+  estimatesMap = buildEstimateMap();
+  if (parseRoute().name === 'holdings') render();
+}
+
+async function loadMacro({ force = false } = {}) {  if (macroLoading) return;
   macroLoading = true;
   const name = parseRoute().name;
   if (name === 'macro') render();
@@ -289,7 +381,7 @@ function render() {
     app.innerHTML = views.allocationPage(state, buildMetricsMap(), expandedAllocCats, macroData, expandedAssetClasses);
   } else if (route.name === 'data') {
     currentFundId = null;
-    app.innerHTML = views.dataPage(state);
+    app.innerHTML = views.dataPage(state, store.storageUsage(state));
   } else if (route.name === 'macro') {
     currentFundId = null;
     app.innerHTML = views.macroPage(macroData, { refreshing: macroLoading });
@@ -306,10 +398,13 @@ function render() {
       sortBy: holdingsSortBy,
       sortDir: holdingsSortDir,
       valuations: buildValuationMap(),
-      macro: macroData
+      macro: macroData,
+      period: holdingsPeriodKey ? { key: holdingsPeriodKey, date: holdingsPeriodDate } : null,
+      estimates: estimatesMap
     });
     maybeAutoFetchHoldings();
     loadValuations().catch(() => {});
+    loadEstimates().catch(() => {});
     ensureMacroForAdvice();
   }
 
@@ -323,8 +418,15 @@ function render() {
 }
 
 function commit() {
-  store.save(state);
+  persist();
   render();
+}
+
+/** 统一持久化入口：写入失败（如配额超限）时提示用户导出备份 */
+function persist() {
+  const ok = store.save(state);
+  if (!ok) toast('本地存储空间不足，保存失败！请到「数据」页导出备份并清理数据', 'error');
+  return ok;
 }
 
 function normalizeTierState(fund) {
@@ -385,8 +487,10 @@ async function refreshFunds(ids = null) {
       updated += 1;
     });
 
-    store.save(state);
+    persist();
     applySip();
+    // 异步回填历史净值（每只基金本次会话只尝试一次，静默降级）
+    backfillAllHistories(funds).catch(() => {});
     if (updated > 0) toast(`已更新 ${updated} 只基金的净值`, 'success');
     if (settled > 0) toast(`已按当日净值确认 ${settled} 笔暂存交易`, 'success');
     if (missing.length > 0) toast(`未取到 ${missing.join('、')} 的净值，可手动录入`, 'warn');
@@ -433,7 +537,7 @@ function applySip() {
   });
 
   if (executedCount > 0) {
-    store.save(state);
+    persist();
     const todayFunds = sipFunds.filter((fund) => fund.sip && fund.sip.lastDate === today);
     if (todayFunds.length > 0) {
       toast(`定投已执行：${todayFunds.map((f) => f.name || f.code).slice(0, 3).join('、')}${todayFunds.length > 3 ? ' 等' : ''}，共 ${executedCount} 期 ¥${Math.round(executedAmount)}`, 'success');
@@ -475,7 +579,7 @@ function handleSip(form) {
     totalAmount: prev ? prev.totalAmount : 0,
     lastDate: prev ? prev.lastDate : ''
   };
-  store.save(state);
+  persist();
   hideSheet();
   applySip();
   render();
@@ -492,23 +596,31 @@ function openTarget(fundId) {
 function handleTarget(form) {
   const fund = getFund(form.dataset.fund);
   if (!fund) return;
-  const targetNav = num(form.elements.targetNav.value);
-  if (!(targetNav > 0)) {
-    toast('请填写有效的目标净值', 'error');
+  const dateStr = String(form.elements.targetDate.value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    toast('请选择有效的目标日期', 'error');
     return;
   }
-  fund.targetNav = targetNav;
-  store.save(state);
+  // 与观察基准同口径：取所选日期或其之前最近有记录交易日的净值；解析失败不落库
+  const resolved = resolveWatchBaseNav(fund, dateStr);
+  if (!resolved) {
+    toast('所选日期早于全部净值记录，无法作为目标', 'error');
+    return;
+  }
+  fund.targetBase = resolved;
+  fund.targetNav = resolved.nav; // 冗余同步，兼容旧字段读取
+  persist();
   hideSheet();
   render();
-  toast('目标净值已保存', 'success');
+  toast(`目标净值已设为 ${resolved.date} 的净值`, 'success');
 }
 
 function clearTarget(fundId) {
   const fund = getFund(fundId);
-  if (!fund || !(num(fund.targetNav) > 0)) return;
+  if (!fund || (!(num(fund.targetNav) > 0) && !fund.targetBase)) return;
   fund.targetNav = 0;
-  store.save(state);
+  fund.targetBase = null;
+  persist();
   render();
   toast('已清除目标净值', 'success');
 }
@@ -534,7 +646,7 @@ function handleWatch(form) {
     return;
   }
   fund.watchBase = { date: base.date, nav: base.nav };
-  store.save(state);
+  persist();
   hideSheet();
   render();
   toast(`观察基准已保存：${base.date} 净值 ${base.nav.toFixed(4)}`, 'success');
@@ -544,7 +656,7 @@ function clearWatch(fundId) {
   const fund = getFund(fundId);
   if (!fund || !fund.watchBase) return;
   fund.watchBase = null;
-  store.save(state);
+  persist();
   render();
   toast('已清除观察基准', 'success');
 }
@@ -615,6 +727,20 @@ document.addEventListener('pointercancel', () => {
   chartPointerActive = false;
 });
 
+/** 持仓区间收益：保存自选起始日并激活 */
+function handlePeriod(form) {
+  const date = String(form.elements.periodDate.value || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    toast('请选择有效的起始日期', 'error');
+    return;
+  }
+  holdingsPeriodKey = 'CUSTOM';
+  holdingsPeriodDate = date;
+  hideSheet();
+  render();
+  toast(`已按 ${date} 起计算区间收益`, 'success');
+}
+
 function stopSip(fundId) {
   const fund = getFund(fundId);
   if (!fund || !fund.sip) return;
@@ -637,7 +763,7 @@ function stopSip(fundId) {
     });
   }
   fund.sip = null;
-  store.save(state);
+  persist();
   render();
   toast('定投已停止，累计记录已并入交易记录', 'success');
 }
@@ -777,7 +903,7 @@ async function confirmBatchImport() {
 
     if (newFunds.length) {
       state.funds.push(...newFunds);
-      store.save(state);
+      persist();
       // 异步拉取 F10 基金类型：FTYPE 原值 + 自动归类三资产
       Promise.all(
         newFunds.map(async (fund) => {
@@ -789,7 +915,7 @@ async function confirmBatchImport() {
         })
       ).then((results) => {
         if (results.some(Boolean)) {
-          store.save(state);
+          persist();
           render();
         }
       });
@@ -932,7 +1058,7 @@ function handleAddFund(form) {
   }
 
   state.funds.push(fund);
-  store.save(state);
+  persist();
   hideSheet();
   render();
   toast('已加入监控', 'success');
@@ -942,10 +1068,12 @@ function handleAddFund(form) {
   fetchFundBasicInfo(fund.code)
     .then((info) => {
       if (!applyFundClassification(fund, info)) return;
-      store.save(state);
+      persist();
       render();
     })
     .catch(() => {});
+  // 异步回填历史净值（约 1 年）：解锁区间收益 / 观察基准 / 走势触摸 / 移动止盈峰值
+  backfillAllHistories([fund]).catch(() => {});
 }
 
 function handleStrategy(form) {
@@ -1008,7 +1136,7 @@ function handleOverride(form) {
   // ''（跟随全局）| 'NORMAL' | 'AGGRESSIVE' | 'NONE'
   fund.strategyOverride = ['NORMAL', 'AGGRESSIVE', 'NONE'].includes(raw) ? raw : null;
   normalizeTierState(fund);
-  store.save(state);
+  persist();
   hideSheet();
   render();
   toast('该基金的策略方案已保存', 'success');
@@ -1052,7 +1180,7 @@ function handleTrade(form) {
       createdAt: Date.now()
     });
 
-    store.save(state);
+    persist();
     hideSheet();
     render();
     toast('底仓已登记', 'success');
@@ -1130,7 +1258,7 @@ function handleTrade(form) {
     trade.pending = pending;
     if (!Number.isInteger(trade.tierIndex) && form.elements.source) trade.source = source;
 
-    store.save(state);
+    persist();
     hideSheet();
     render();
     toast(pending ? '净值未更新，记录已暂存' : '交易已更新', 'success');
@@ -1166,7 +1294,7 @@ function handleTrade(form) {
     if (batch) batch.closed = true;
   }
 
-  store.save(state);
+  persist();
   hideSheet();
   render();
   toast(
@@ -1199,7 +1327,7 @@ function handleManualNav(form) {
   // 手动补录净值同样会确认对应日期的暂存交易
   const settled = settleFundPending(fund);
 
-  store.save(state);
+  persist();
   hideSheet();
   render();
   toast(settled > 0 ? `净值已更新，已确认 ${settled} 笔暂存交易` : '净值已更新', 'success');
@@ -1256,7 +1384,7 @@ async function deleteFund(fundId) {
   });
   if (!ok) return;
   state.funds = state.funds.filter((item) => item.id !== fundId);
-  store.save(state);
+  persist();
   if (parseRoute().name === 'detail') location.hash = '#/holdings';
   else render();
   toast('已删除', 'success');
@@ -1274,7 +1402,7 @@ async function deleteTrade(fundId, tradeId) {
   });
   if (!ok) return;
   fund.trades = fund.trades.filter((item) => item.id !== tradeId);
-  store.save(state);
+  persist();
   render();
   toast('记录已删除', 'success');
 }
@@ -1312,7 +1440,7 @@ async function handleImportFile(input) {
     });
     if (!ok) return;
     state = imported;
-    store.save(state);
+    persist();
     render();
     toast('备份已导入', 'success');
   } catch (error) {
@@ -1349,7 +1477,7 @@ async function clearAllData() {
   if (!ok) return;
   store.clear();
   state = store.defaultState();
-  store.save(state);
+  persist();
   location.hash = '#/holdings';
   render();
   toast('数据已清空', 'success');
@@ -1377,7 +1505,7 @@ function handleSheetChip(group, value) {
     if (group === 'hs-by') holdingsSortBy = value;
     else if (group === 'hs-dir') holdingsSortDir = value;
     render();
-    showSheet({ title: '排序基金', body: views.holdingsSortSheetBody(holdingsSortBy, holdingsSortDir) });
+    showSheet({ title: '排序基金', body: views.holdingsSortSheetBody(holdingsSortBy, holdingsSortDir, holdingsPeriodKey != null) });
   }
 }
 
@@ -1477,8 +1605,21 @@ document.addEventListener('click', (event) => {
     case 'open-holdings-sort': {
       showSheet({
         title: '排序基金',
-        body: views.holdingsSortSheetBody(holdingsSortBy, holdingsSortDir)
+        body: views.holdingsSortSheetBody(holdingsSortBy, holdingsSortDir, holdingsPeriodKey != null)
       });
+      break;
+    }
+    case 'set-period': {
+      const key = target.dataset.key;
+      if (!['W1', 'M1', 'M3', 'CUSTOM'].includes(key)) break;
+      if (key === 'CUSTOM') {
+        // 自选：打开日期 sheet（保存后激活）；已激活自选时再次点击重新打开以便修改
+        showSheet(views.periodSheet(holdingsPeriodKey === 'CUSTOM' ? holdingsPeriodDate : ''));
+        break;
+      }
+      // 同一预置再点一次 → 取消
+      holdingsPeriodKey = holdingsPeriodKey === key ? null : key;
+      render();
       break;
     }
     case 'reset-preset': {
@@ -1709,6 +1850,9 @@ document.addEventListener('submit', (event) => {
     case 'save-watch':
       handleWatch(form);
       break;
+    case 'save-period':
+      handlePeriod(form);
+      break;
     default:
       break;
   }
@@ -1886,7 +2030,7 @@ document.addEventListener('change', (event) => {
     const fund = getFund(toggle.dataset.fund);
     if (fund) {
       fund.logicIntact = Boolean(toggle.checked);
-      store.save(state);
+      persist();
       render();
     }
     return;
@@ -1950,7 +2094,7 @@ state.funds.forEach((fund) => {
   settledAtBoot += settleFundPending(fund);
 });
 if (settledAtBoot > 0) {
-  store.save(state);
+  persist();
   toast(`已按当日净值确认 ${settledAtBoot} 笔暂存交易`, 'success');
 }
 

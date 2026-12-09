@@ -7,6 +7,7 @@ import {
   classifyAssetClass,
   computeFundMetrics,
   computeFundTargets,
+  computePeriodWeightedReturn,
   computePortfolio,
   computeMacroAdvice,
   computePosition,
@@ -15,6 +16,7 @@ import {
   fundAssetKind,
   isOverseasFtype,
   isWeekday,
+  mergeNavHistory,
   navChartHit,
   navChartPoints,
   NAV_CHART_GEO,
@@ -24,6 +26,9 @@ import {
   recommendAssetScheme,
   resolveStrategyByKey,
   resolveTradeNav,
+  computePeriodReturn,
+  resolvePeriodStartDate,
+  PERIOD_PRESETS,
   resolveWatchBaseNav,
   settlePendingTrades,
   simulateAdd,
@@ -31,7 +36,7 @@ import {
   summarizeAttention,
   validateStrategy
 } from '../js/strategy.js';
-import { VERSION, normalizeState } from '../js/store.js';
+import { VERSION, normalizeState, storageUsage } from '../js/store.js';
 
 let passed = 0;
 let failed = 0;
@@ -596,6 +601,46 @@ test('navChartHit：无效输入 → null；y 百分比在图内', () => {
   assert.equal(navChartHit([{ date: 'bad', nav: 1 }, { date: '2026-11-01', nav: 1 }], 0.5), null, '非法日期过滤后不足');
 });
 
+// ===== 持仓区间收益（近一周/近一月/近三月/自选） =====
+
+test('resolvePeriodStartDate：预设 key → N 天前 ISO；自选日期原样；非法 → 空', () => {
+  close((Date.parse(todayIso) - Date.parse(resolvePeriodStartDate('W1'))) / 86400000, 7, 0.05, '近一周 = 7 天前');
+  close((Date.parse(todayIso) - Date.parse(resolvePeriodStartDate('M1'))) / 86400000, 30, 0.05, '近一月 = 30 天前');
+  close((Date.parse(todayIso) - Date.parse(resolvePeriodStartDate('M3'))) / 86400000, 90, 0.05, '近三月 = 90 天前');
+  assert.equal(resolvePeriodStartDate('2026-11-01'), '2026-11-01', '自选日期原样返回');
+  assert.equal(resolvePeriodStartDate('XX'), '', '非法 key');
+  assert.equal(resolvePeriodStartDate(''), '', '空输入');
+  assert.deepEqual(Object.keys(PERIOD_PRESETS), ['W1', 'M1', 'M3']);
+});
+
+test('computePeriodReturn：净值区间涨跌幅，起始日周末自动取最近交易日', () => {
+  // 11-01(周日) 无净值 → 兜底取 10-31；当前净值 1.2 → (1.2/1.1−1)×100
+  const fund = fundWith([], {
+    nav: 1.2,
+    navDate: '2026-11-30',
+    navHistory: [
+      { date: '2026-10-31', nav: 1.1 },
+      { date: '2026-11-30', nav: 1.2 }
+    ]
+  });
+  const r = computePeriodReturn(fund, '2026-11-01');
+  assert.equal(r.startDate, '2026-10-31', '起始日取最近有记录交易日');
+  close(r.baseNav, 1.1, 1e-9);
+  close(r.pct, (1.2 / 1.1 - 1) * 100, 1e-9, '区间涨跌幅');
+});
+
+test('computePeriodReturn：早于记录 / 晚于最新净值日 / 非法起始日 → null', () => {
+  const fund = fundWith([], {
+    nav: 1.2,
+    navDate: '2026-11-30',
+    navHistory: [{ date: '2026-11-30', nav: 1.2 }]
+  });
+  assert.equal(computePeriodReturn(fund, '2026-11-01'), null, '早于本地记录');
+  assert.equal(computePeriodReturn(fund, '2026-12-15'), null, '晚于最新净值日');
+  assert.equal(computePeriodReturn(fund, ''), null, '空起始日');
+  assert.equal(computePeriodReturn(fund, 'BADKEY'), null, '非法 key');
+});
+
 // ===== 目标净值与观察基准（详情页「目标与观察」卡） =====
 
 test('computeFundTargets：目标在上方显示还需上涨的百分比', () => {
@@ -604,6 +649,15 @@ test('computeFundTargets：目标在上方显示还需上涨的百分比', () =>
   const t = computeFundTargets(fund);
   close(t.targetNav, 1.25, 1e-9, '目标净值');
   close(t.targetGapPct, 25, 1e-9, '距离目标 +25%');
+  assert.equal(t.targetDate, '', '旧版手输无目标日期');
+});
+
+test('computeFundTargets：targetBase（按日期解析）优先于旧 targetNav', () => {
+  const fund = fundWith([], { nav: 1.0, targetNav: 9.9, targetBase: { date: '2026-12-01', nav: 1.25 } });
+  const t = computeFundTargets(fund);
+  close(t.targetNav, 1.25, 1e-9, '以 targetBase 净值为准');
+  assert.equal(t.targetDate, '2026-12-01');
+  close(t.targetGapPct, 25, 1e-9, '还需上涨 25%');
 });
 
 test('computeFundTargets：已超过目标显示负差距与超出幅度', () => {
@@ -1492,6 +1546,89 @@ test('computeFundMetrics：暂存买入不参与当日买入市值与持仓', ()
   const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
   close(metrics.position.cost, 10000, 1e-9, '持仓成本不含暂存');
   close(metrics.marketValue, 11000, 1e-6, '市值不含暂存买入');
+});
+
+// ===== 区间收益持仓加权汇总（computePeriodWeightedReturn）=====
+
+test('computePeriodWeightedReturn：按当前已结算份额加权', () => {
+  // 份额 1000，nav 1.2，baseNav 1.0 → gain 200, base 1000, pct 20%
+  const r = computePeriodWeightedReturn([{ shares: 1000, nav: 1.2, baseNav: 1.0 }]);
+  close(r.gain, 200, 1e-9, '加权盈亏');
+  close(r.base, 1000, 1e-9, '加权基准');
+  close(r.pct, 20, 1e-9, '加权涨跌');
+});
+
+test('computePeriodWeightedReturn：多只基金求和', () => {
+  const r = computePeriodWeightedReturn([
+    { shares: 1000, nav: 1.2, baseNav: 1.0 },
+    { shares: 500, nav: 0.9, baseNav: 1.0 }
+  ]);
+  close(r.gain, 150, 1e-9, '盈亏相加');
+  close(r.base, 1500, 1e-9, '基准相加');
+  close(r.pct, 10, 1e-9, '加权百分比');
+});
+
+test('computePeriodWeightedReturn：非法条目跳过，全部无效返回 null', () => {
+  assert.equal(computePeriodWeightedReturn([{ shares: 0, nav: 1.2, baseNav: 1.0 }]), null);
+  assert.equal(computePeriodWeightedReturn([{ shares: 100, nav: 0, baseNav: 1.0 }]), null);
+  assert.equal(computePeriodWeightedReturn([]), null);
+  assert.equal(computePeriodWeightedReturn(null), null);
+});
+
+// ===== 历史净值回填合并（mergeNavHistory）=====
+
+test('mergeNavHistory：空历史 + 回填数据 → 升序全量', () => {
+  const merged = mergeNavHistory(
+    [],
+    [{ date: '2026-12-05', nav: 1.2 }, { date: '2026-12-04', nav: 1.1 }]
+  );
+  assert.deepEqual(merged.map((p) => p.date), ['2026-12-04', '2026-12-05']);
+  assert.deepEqual(merged.map((p) => p.nav), [1.1, 1.2]);
+});
+
+test('mergeNavHistory：同日净值接口优先覆盖', () => {
+  const merged = mergeNavHistory(
+    [{ date: '2026-12-04', nav: 1.0 }, { date: '2026-12-05', nav: 1.2 }],
+    [{ date: '2026-12-04', nav: 1.05 }]
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].nav, 1.05); // 接口净值视为权威
+  assert.equal(merged[1].nav, 1.2);
+});
+
+test('mergeNavHistory：非法点丢弃 + keep 截断保留最近', () => {
+  const merged = mergeNavHistory(
+    [{ date: '2026-12-04', nav: 1.0 }],
+    [
+      { date: 'bad-date', nav: 1.1 },
+      { date: '2026-12-05', nav: -1 },
+      { date: '2026-12-06', nav: 1.3 },
+      { date: '2026-12-07', nav: 1.4 }
+    ],
+    { keep: 2 }
+  );
+  assert.deepEqual(merged.map((p) => p.date), ['2026-12-06', '2026-12-07']);
+});
+
+test('mergeNavHistory：现有历史为 null/非数组不报错', () => {
+  const merged = mergeNavHistory(null, [{ date: '2026-12-04', nav: 1.1 }]);
+  assert.equal(merged.length, 1);
+});
+
+// ===== localStorage 体积监控（storageUsage）=====
+
+test('storageUsage：字节数与配额口径', () => {
+  const usage = storageUsage({ funds: [], categories: [], settings: {} });
+  assert.ok(usage.bytes > 0, '有序列化即有体积');
+  assert.equal(usage.quotaBytes, 5 * 1024 * 1024);
+  assert.equal(usage.warn, false, '小体积不告警');
+});
+
+test('storageUsage：超 80% 配额告警', () => {
+  const big = { funds: [], padding: 'x'.repeat(5 * 1024 * 1024) };
+  const usage = storageUsage(big);
+  assert.equal(usage.warn, true, '超 4MB 告警');
+  assert.ok(usage.bytes >= 5 * 1024 * 1024);
 });
 
 console.log(`\n${passed} 通过，${failed} 失败`);

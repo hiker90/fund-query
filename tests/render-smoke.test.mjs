@@ -1,0 +1,331 @@
+/**
+ * 渲染冒烟测试：以最小 DOM stub 导入视图模块，渲染全部页面与弹层模板，
+ * 断言关键 DOM 结构存在，防止拆分/重构后的 ReferenceError / 白屏。
+ *
+ * 视图函数本身是纯字符串模板，只需 stub ui.js 顶层用到的 document.addEventListener。
+ * 运行：node tests/render-smoke.test.mjs
+ */
+import assert from 'node:assert/strict';
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function check(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (error) {
+    failed++;
+    failures.push({ name, error });
+    console.error(`  ✗ ${name}\n    ${error.message}`);
+  }
+}
+
+// —— 最小 DOM stub（必须在动态 import 之前就位）——
+globalThis.document = {
+  addEventListener() {},
+  removeEventListener() {},
+  getElementById() { return null; },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement() {
+    return { style: {}, setAttribute() {}, appendChild() {}, remove() {}, classList: { add() {}, remove() {} } };
+  },
+  head: { appendChild() {} },
+  body: { appendChild() {}, classList: { add() {}, remove() {} } }
+};
+globalThis.window = { addEventListener() {} };
+
+const { computeFundMetrics } = await import('../js/strategy.js');
+const views = await import('../js/views.js');
+
+// —— 样本数据 ——
+function buildNavHistory(days, baseNav = 1.2) {
+  const history = [];
+  const end = new Date('2026-12-07T12:00:00');
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(end.getTime() - i * 86400000);
+    const date = d.toISOString().slice(0, 10);
+    // 跳过周末，模拟交易日净值
+    const day = d.getUTCDay();
+    if (day === 0 || day === 6) continue;
+    history.push({ date, nav: +(baseNav * (1 + Math.sin(i) * 0.01)).toFixed(4) });
+  }
+  return history;
+}
+
+function buildFund() {
+  return {
+    id: 'fund-1',
+    code: '110022',
+    name: '消费行业',
+    category: '消费',
+    assetClass: 'EQUITY',
+    ftype: '指数型-股票',
+    nav: 1.5,
+    navDate: '2026-12-07',
+    navUpdatedAt: Date.now(),
+    navHistory: buildNavHistory(40),
+    strategyOverride: null,
+    peakNav: 1.55,
+    tierState: [false, false, false],
+    logicIntact: true,
+    targetNav: 1.8,
+    watchBase: { date: '2026-11-01', nav: 1.3 },
+    sip: null,
+    trades: [
+      {
+        id: 't1',
+        type: 'BUY',
+        source: 'BASE',
+        date: '2026-11-01',
+        nav: 1.2,
+        amount: 10000,
+        shares: 8333.33,
+        fee: 0,
+        note: '',
+        pending: false,
+        createdAt: 1
+      }
+    ]
+  };
+}
+
+function buildState(fund) {
+  return {
+    version: 6,
+    settings: { defaultStrategy: 'NORMAL', assetTargets: { equity: 60, bond: 30, gold: 10 } },
+    categories: [{ name: '消费', targetPct: 60 }],
+    funds: [fund]
+  };
+}
+
+const fund = buildFund();
+const state = buildState(fund);
+const metrics = computeFundMetrics(fund, 'NORMAL');
+const metricsMap = new Map([[fund.id, metrics]]);
+
+const SAMPLE_MACRO = {
+  equityBond: { ratio: 1.5, ratioPercentile: 62, earningsYield: 5.5, erp: 1.2, sampleSize: 1200 },
+  usTermSpreadBp: 35,
+  cnTermSpreadBp: 45,
+  usRealRate: 1.1,
+  oilYoyPct: 8,
+  us10y: { price: 4.2, changePct: 0.5 },
+  us2y: { price: 3.9, changePct: -0.2 },
+  cn10y: { price: 2.1, changePct: 0.1 },
+  cn2y: { price: 1.6, changePct: 0 },
+  gold: { price: 2600, changePct: 1.2 },
+  dxy: { price: 104.5 },
+  oil: { price: 72.3, changePct: -0.8 },
+  csi300: { pe: 12.5 },
+  economy: { cpiYoy: 0.4, ppiYoy: -1.2, pmi: 50.3, pmiNonMfg: 51.2, time: '2026年11月' },
+  updatedAt: Date.now()
+};
+
+console.log('== 渲染冒烟 ==');
+
+check('holdingsPage：hero / 基金卡 / 筛选工具栏关键结构', () => {
+  const html = views.holdingsPage(state, metricsMap, { filterState: null });
+  assert.match(html, /持仓监控/);
+  assert.match(html, /hero-card/);
+  assert.match(html, /fund-card/);
+  assert.match(html, /摊薄成本/);
+  assert.match(html, /data-action="refresh-all"/);
+  assert.match(html, /class="fab"/);
+});
+
+check('holdingsPage：触发止盈状态时渲染今日关注卡', () => {
+  const html = views.holdingsPage(state, metricsMap, { filterState: null });
+  // 样本净值 1.5 > 止盈线 1.44（成本 1.2 × 1.2）→ 触发止盈，今日关注应有条目
+  assert.match(html, /attention-card/);
+});
+
+check('holdingsPage：区间收益激活时显示 tabs 与持仓加权汇总', () => {
+  const html = views.holdingsPage(state, metricsMap, {
+    filterState: null,
+    period: { key: 'M1', date: '' }
+  });
+  assert.match(html, /近一月/);
+  assert.match(html, /period-note/);
+  assert.match(html, /period-summary/); // 持仓加权汇总卡
+  assert.match(html, /持仓加权涨跌/);
+  assert.match(html, /净值涨跌/); // fund-period 行
+});
+
+check('holdingsSortSheetBody：含区间涨跌维度与未激活提示', () => {
+  const body = views.holdingsSortSheetBody('periodReturn', 'desc', false);
+  assert.match(body, /区间涨跌/);
+  assert.match(body, /先在持仓页激活区间/);
+  const bodyActive = views.holdingsSortSheetBody('periodReturn', 'desc', true);
+  assert.doesNotMatch(bodyActive, /先在持仓页激活区间/);
+});
+
+check('holdingsPage：本地净值不足时加权汇总不显示', () => {
+  const sparse = { ...buildFund(), navHistory: [{ date: '2026-12-07', nav: 1.5 }] };
+  const sparseState = buildState(sparse);
+  const m = computeFundMetrics(sparse, 'NORMAL');
+  const html = views.holdingsPage(sparseState, new Map([[sparse.id, m]]), {
+    filterState: null,
+    period: { key: 'M1', date: '' }
+  });
+  assert.doesNotMatch(html, /period-weighted/);
+});
+
+check('holdingsPage：盘中估值行渲染（估值数值 + 预估涨跌 + 时间）', () => {
+  const html = views.holdingsPage(state, metricsMap, {
+    filterState: null,
+    estimates: new Map([['110022', { gsz: 1.5123, gszzl: 0.82, gztime: '2026-12-08 14:30' }]])
+  });
+  assert.match(html, /盘中估值/);
+  assert.match(html, /1\.5123/);
+  assert.match(html, /\+0\.82%/);
+  assert.match(html, /14:30/);
+});
+
+check('holdingsPage：估值水平胶囊渲染', () => {
+  const html = views.holdingsPage(state, metricsMap, {
+    filterState: null,
+    valuations: new Map([['110022', { percentile: 78, label: '高估', tone: 'danger' }]])
+  });
+  assert.match(html, /估值 78%·高估/);
+});
+
+check('detailPage：详情页全部卡片结构', () => {
+  const html = views.detailPage(metrics);
+  assert.match(html, /净值走势/);
+  assert.match(html, /chart-stage/);
+  assert.match(html, /data-chart-readout/); // 固定读数条
+  assert.match(html, /目标与观察/);
+  assert.match(html, /定投计划/);
+  assert.match(html, /规则锚点/);
+  assert.match(html, /分档补仓/);
+  assert.match(html, /补仓模拟器/);
+  assert.match(html, /交易记录/);
+  assert.match(html, /持仓管理/);
+  assert.match(html, /目标净值/); // targetNav=1.8 已设置
+});
+
+check('detailPage：锁定类基金显示宏观方向卡而非规则锚点', () => {
+  const bondFund = { ...buildFund(), assetClass: 'BOND', ftype: '债券型-混合' };
+  const m = computeFundMetrics(bondFund, 'NORMAL');
+  const html = views.detailPage(m);
+  assert.match(html, /宏观方向/);
+  assert.doesNotMatch(html, /规则锚点/);
+});
+
+check('tradesPage：汇总与交易列表', () => {
+  const html = views.tradesPage(state, metricsMap);
+  assert.match(html, /交易明细/);
+  assert.match(html, /累计投入/);
+  assert.match(html, /filter-tab/);
+  assert.match(html, /买入 · 底仓/);
+});
+
+check('strategyPage：预置卡 + 回测卡 + 策略说明', () => {
+  const html = views.strategyPage(state);
+  assert.match(html, /交易策略/);
+  assert.match(html, /普通方案/);
+  assert.match(html, /激进方案/);
+  assert.match(html, /策略回测/); // navHistory ≥ 5 条
+  assert.match(html, /策略说明/);
+  assert.match(html, /当前默认/);
+});
+
+check('allocationPage：三资产标签渲染推荐方案 + 再平衡', () => {
+  const html = views.allocationPage(state, metricsMap);
+  assert.match(html, /三资产再平衡/);
+  assert.match(html, /宏观推荐方案/);
+  assert.match(html, /filter-tab/);
+});
+
+check('allocationPage：自定义分类标签渲染类别管理', () => {
+  views.setAllocTab('category');
+  const html = views.allocationPage(state, metricsMap);
+  assert.match(html, /类别管理/);
+  assert.match(html, /已配置目标合计/);
+  views.setAllocTab('asset'); // 复位
+});
+
+check('dataPage：渲染存储占用监控行', () => {
+  const html = views.dataPage(state, { bytes: 512 * 1024, quotaBytes: 5 * 1024 * 1024, warn: false });
+  assert.match(html, /数据概览/);
+  assert.match(html, /存储占用/);
+  assert.match(html, /512\.0 KB/);
+  assert.doesNotMatch(html, /接近配额上限/);
+});
+
+check('dataPage：接近配额时显示警告', () => {
+  const html = views.dataPage(state, { bytes: 4.6 * 1024 * 1024, quotaBytes: 5 * 1024 * 1024, warn: true });
+  assert.match(html, /接近配额上限/);
+});
+
+check('dataPage：无 storageInfo 时不渲染存储行', () => {
+  const html = views.dataPage(state);
+  assert.doesNotMatch(html, /存储占用/);
+});
+
+check('macroPage：加载态渲染', () => {
+  const html = views.macroPage(null);
+  assert.match(html, /正在加载宏观数据/);
+});
+
+check('macroPage：数据态渲染速览 + 七张指标卡', () => {
+  const html = views.macroPage(SAMPLE_MACRO);
+  assert.match(html, /资产方向速览/);
+  assert.match(html, /股债性价比/);
+  assert.match(html, /美国实际利率/);
+  assert.match(html, /美债期限利差/);
+  assert.match(html, /中国期限利差/);
+  assert.match(html, /通胀与景气/);
+  assert.match(html, /COMEX 黄金/);
+  assert.match(html, /NYMEX 原油/);
+});
+
+check('弹层模板：period / target / watch / sip sheet', () => {
+  assert.match(views.periodSheet('2026-11-01').body, /save-period/);
+  assert.match(views.targetSheet(fund).body, /save-target/);
+  assert.match(views.watchSheet(fund).body, /save-watch/);
+  assert.match(views.sipSheet(fund, '2026-12-08').body, /save-sip/);
+});
+
+check('弹层模板：添加基金 / 交易 / 手动净值 / 策略覆盖 / 批量导入（字符串型）', () => {
+  assert.match(views.addFundSheetBody(state.categories), /add-fund/);
+  assert.match(views.tradeSheetBody(fund, metrics), /add-trade/);
+  assert.match(views.manualNavSheetBody(fund), /manual-nav/);
+  assert.match(views.overrideSheetBody(fund, 'NORMAL'), /override/);
+  assert.match(views.batchImportSheetBody(), /batch-import/);
+});
+
+check('弹层模板：批量导入预览行渲染', () => {
+  const html = views.batchPreviewHtml(
+    { rows: [{ lineNo: 1, code: '110022', amount: 10500, returnPct: 5.2 }], errors: [] },
+    state
+  );
+  assert.match(html, /可导入 0 只/); // 110022 已存在 → dup
+  assert.match(html, /is-dup/);
+});
+
+check('holdingsFilterSheetBody / holdingsSortSheetBody 渲染', () => {
+  const filterBody = views.holdingsFilterSheetBody(state, {
+    statuses: new Set(),
+    ftypes: new Set(),
+    assetClasses: new Set(),
+    strategies: new Set(),
+    categories: new Set()
+  });
+  assert.match(filterBody, /基金状态/);
+  const sortBody = views.holdingsSortSheetBody('status', 'asc');
+  assert.match(sortBody, /排序维度/);
+});
+
+check('simResultHtml：无效输入返回占位文案', () => {
+  assert.match(views.simResultHtml(null, null), /输入补仓金额与净值后显示结果/);
+});
+
+console.log(`\n通过 ${passed} / ${passed + failed}`);
+if (failed > 0) {
+  process.exit(1);
+}

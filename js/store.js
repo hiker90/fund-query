@@ -244,8 +244,10 @@ function sanitizeFund(fund) {
     sip: fund.sip,
     tierState: Array.isArray(fund.tierState) ? fund.tierState.map(Boolean) : [],
     logicIntact: fund.logicIntact !== false,
-    // 目标净值（0 = 未设置）
+    // 目标净值（0 = 未设置）：旧版手输字段，targetBase 存在时以 targetBase 为权威
     targetNav: num(fund.targetNav),
+    // 目标净值来源日期（null = 未设置）：存解析后的目标日期与净值，不依赖 navHistory 存活
+    targetBase: sanitizeWatchBase(fund.targetBase),
     // 观察基准（null = 未设置）：存解析后的基准日期与净值，不依赖 navHistory 存活
     watchBase: sanitizeWatchBase(fund.watchBase)
   };
@@ -316,6 +318,19 @@ export function save(state) {
     console.error('保存本地数据失败', error);
     return false;
   }
+}
+
+/** localStorage 体积统计（纯函数）：UTF-8 字节数；warn = 超过 5MB 配额的 80% */
+export function storageUsage(state) {
+  let bytes = 0;
+  try {
+    const raw = JSON.stringify(state);
+    bytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(raw).length : raw.length * 2;
+  } catch {
+    bytes = 0;
+  }
+  const quotaBytes = 5 * 1024 * 1024;
+  return { bytes, quotaBytes, warn: bytes > quotaBytes * 0.8 };
 }
 
 export function clear() {
