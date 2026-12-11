@@ -700,6 +700,13 @@ a {
   gap: 10px;
 }
 
+/* 回测：运行回测 + 一键应用（各自独占一行） */
+.bt-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .bt-range-dates[hidden] {
   display: none;
 }
@@ -926,6 +933,67 @@ a {
 
 .preset-card-editable .radio-default b {
   font-size: 15px;
+}
+
+/* 预置卡头部操作图标按钮（应用到持仓 / 恢复默认） */
+.preset-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 批量应用策略弹层：基金勾选行 */
+.pick-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 2px;
+  border-bottom: 1px solid var(--line);
+}
+
+.pick-row:last-of-type {
+  border-bottom: none;
+}
+
+.pick-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.pick-row.pick-all {
+  border-bottom: 1px solid var(--line);
+}
+
+.pick-row .pick-name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pick-row .pick-name b {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.pick-row .pick-name small {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 勾选行首行：名称 + 推荐策略徽章同行 */
+.pick-name-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 一键应用回测结果：跳过行（样本不足/持平）置灰 */
+.pick-row.is-skip {
+  opacity: 0.6;
 }
 
 .preset-card-editable .preset-desc {

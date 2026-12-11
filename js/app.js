@@ -13,6 +13,7 @@ import {
   navChartPoints,
   num,
   parseBatchText,
+  pickBestStrategyKey,
   resolvePeakStartDate,
   resolveStrategyByKey,
   resolveTradeNav,
@@ -695,7 +696,7 @@ function daysAgoISO(days) {
   return `${d.getFullYear()}-${m}-${day}`;
 }
 
-/** 回测时间段解析：ALL → null（不过滤）；预设 → N 天前起点；自选 → 读日期输入并校验 */
+/** 回测时间段解析：ALL → null（不过滤）；预设 → N 天前起点；自选 → 读日期输入并校验（失败 → undefined） */
 function resolveBacktestRange() {
   const { key } = views.getBacktestRange();
   if (key === 'ALL') return null;
@@ -706,16 +707,73 @@ function resolveBacktestRange() {
     const endDate = endInput ? String(endInput.value || '').trim() : '';
     if ((startDate && !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) || (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate))) {
       toast('自选日期无效，请检查后重试', 'error');
-      return null;
+      return undefined;
     }
     if (startDate && endDate && startDate > endDate) {
       toast('开始日期不能晚于结束日期', 'error');
-      return null;
+      return undefined;
     }
     return { startDate, endDate };
   }
   const days = { M3: 90, M6: 180, Y1: 365 }[key] || 0;
   return days ? { startDate: daysAgoISO(days), endDate: '' } : null;
+}
+
+/** 一键应用最优方案：弹层内回测全部适用基金（普通/激进，全部时间），勾选后应用推荐策略 */
+let autoApplyResults = null; // 最近一次一键回测结果（模块态，不持久化）
+
+function openAutoApply() {
+  const eligible = state.funds.filter((f) => fundAssetKind(f) === 'EQUITY');
+  if (eligible.length === 0) {
+    toast('暂无适用分档策略的权益基金', 'error');
+    return;
+  }
+  showSheet({ title: '一键应用最优方案', body: views.autoApplyIntroBody(eligible.length) });
+}
+
+function runAutoApplyBacktest() {
+  showSheet({ title: '一键应用最优方案', body: views.autoApplyLoadingBody(), tall: true });
+  // 先渲染加载态再计算，避免长任务阻塞时白屏
+  setTimeout(() => {
+    const eligible = state.funds.filter((f) => fundAssetKind(f) === 'EQUITY');
+    autoApplyResults = eligible.map((fund) => {
+      const normal = backtestStrategy(fund.navHistory, 'NORMAL', 10000, state.settings.strategies, null);
+      const aggressive = backtestStrategy(fund.navHistory, 'AGGRESSIVE', 10000, state.settings.strategies, null);
+      return { fund, normal, aggressive, best: pickBestStrategyKey(normal, aggressive) };
+    });
+    showSheet({
+      title: '一键应用最优方案',
+      body: views.autoApplyResultSheetBody(autoApplyResults, state.settings.defaultStrategy),
+      tall: true
+    });
+  }, 30);
+}
+
+function handleAutoApplyResults(form) {
+  if (!Array.isArray(autoApplyResults) || autoApplyResults.length === 0) {
+    hideSheet();
+    return;
+  }
+  const checked = Array.from(form.querySelectorAll('input[name="applyIds"]:checked'));
+  if (checked.length === 0) {
+    toast('请至少勾选一只基金', 'error');
+    return;
+  }
+  const bestById = new Map(autoApplyResults.filter((r) => r.best).map((r) => [r.fund.id, r.best]));
+  let changed = 0;
+  checked.forEach((cb) => {
+    const id = String(cb.value || '').split(':')[0];
+    const best = bestById.get(id);
+    const fund = getFund(id);
+    if (!best || !fund || fund.strategyOverride === best) return;
+    fund.strategyOverride = best;
+    normalizeTierState(fund);
+    changed += 1;
+  });
+  persist();
+  hideSheet();
+  render();
+  toast(changed > 0 ? `已为 ${changed} 只基金应用推荐策略` : '勾选基金已是推荐策略，无需修改', changed > 0 ? 'success' : 'info');
 }
 
 /** 观察基准：打开设置 sheet / 保存（解析所选日期净值）/ 清除 */
@@ -869,6 +927,22 @@ function openBatchImport() {
     title: '批量导入底仓',
     subtitle: '每行：代码, 持仓金额, 持仓收益率',
     body: views.batchImportSheetBody(),
+    tall: true
+  });
+}
+
+/** 策略预置卡批量应用：仅策略适用基金（权益且非海外/QDII）可选 */
+function openBatchApply(key) {
+  if (!STRATEGY_KEYS.includes(key)) return;
+  const eligible = state.funds.filter((f) => fundAssetKind(f) === 'EQUITY');
+  if (eligible.length === 0) {
+    toast('暂无适用分档策略的权益基金', 'error');
+    return;
+  }
+  const label = key === 'AGGRESSIVE' ? '激进' : '普通';
+  showSheet({
+    title: `应用「${label}方案」到持仓基金`,
+    body: views.batchApplySheetBody(key, eligible, state.settings.defaultStrategy),
     tall: true
   });
 }
@@ -1235,6 +1309,30 @@ function handleOverride(form) {
   hideSheet();
   render();
   toast('该基金的策略方案已保存', 'success');
+}
+
+/** 批量应用策略：勾选基金的策略覆盖统一改为所选预置方案 */
+function handleBatchApplyStrategy(form) {
+  const key = String(form.dataset.key || '');
+  if (!STRATEGY_KEYS.includes(key)) return;
+
+  const checked = Array.from(form.querySelectorAll('input[name="fundIds"]:checked'));
+  if (checked.length === 0) {
+    toast('请至少勾选一只基金', 'error');
+    return;
+  }
+  const ids = new Set(checked.map((cb) => cb.value));
+  let count = 0;
+  state.funds.forEach((fund) => {
+    if (!ids.has(fund.id)) return;
+    fund.strategyOverride = key;
+    normalizeTierState(fund);
+    count += 1;
+  });
+  persist();
+  hideSheet();
+  render();
+  toast(`已将 ${count} 只基金的策略覆盖设为「${key === 'AGGRESSIVE' ? '激进' : '普通'}」`, 'success');
 }
 
 function handleTrade(form) {
@@ -1718,6 +1816,11 @@ document.addEventListener('click', (event) => {
       render();
       break;
     }
+    case 'apply-preset-batch': {
+      // 策略预置卡 → 批量应用到持仓基金弹层
+      openBatchApply(target.dataset.key);
+      break;
+    }
     case 'reset-preset': {
       const key = target.dataset.key;
       if (!key || !STRATEGY_KEYS.includes(key)) break;
@@ -1753,15 +1856,23 @@ document.addEventListener('click', (event) => {
       const fund = getFund(fundId);
       const key = keySelect && keySelect.value === 'AGGRESSIVE' ? 'AGGRESSIVE' : 'NORMAL';
       const range = resolveBacktestRange();
-      if (range === null) break; // 自选时间段校验失败，已 toast
+      if (range === undefined) break; // 自选时间段校验失败，已 toast
       // 持久化选择：运行后重渲染不重置基金/方案/时间段
       views.setBacktestSelection(fundId, key);
       views.setBacktestResult(
         fund
-          ? backtestStrategy(fund.navHistory, key, 10000, state.settings.strategies, range)
+          ? backtestStrategy(fund.navHistory, key, 10000, state.settings.strategies, range) // range=null = 全部时间不过滤
           : { ok: false, reason: '未找到基金，请重新选择' }
       );
       render();
+      break;
+    }
+    case 'auto-apply-best': {
+      openAutoApply();
+      break;
+    }
+    case 'auto-apply-run': {
+      runAutoApplyBacktest();
       break;
     }
     case 'pick-backtest-range': {
@@ -1956,6 +2067,12 @@ document.addEventListener('submit', (event) => {
     case 'override':
       handleOverride(form);
       break;
+    case 'batch-apply-strategy':
+      handleBatchApplyStrategy(form);
+      break;
+    case 'auto-apply-results':
+      handleAutoApplyResults(form);
+      break;
     case 'add-trade':
       handleTrade(form);
       break;
@@ -2068,6 +2185,23 @@ document.addEventListener('input', (event) => {
 });
 
 document.addEventListener('change', (event) => {
+  // 批量应用策略弹层：全选/取消全选联动
+  if (event.target.matches('[data-action="batch-apply-all"]')) {
+    const form = event.target.closest('form[data-form="batch-apply-strategy"]');
+    if (!form) return;
+    form.querySelectorAll('input[name="fundIds"]').forEach((cb) => {
+      cb.checked = event.target.checked;
+    });
+    return;
+  }
+  // 批量选择弹层（批量应用策略 / 一键应用推荐）成员勾选变化时同步「全选」状态
+  if (event.target.name === 'fundIds' || event.target.name === 'applyIds') {
+    const form = event.target.closest('form[data-form="batch-apply-strategy"]');
+    const boxes = form ? Array.from(form.querySelectorAll('input[name="fundIds"]')) : [];
+    const master = form ? form.querySelector('[data-action="batch-apply-all"]') : null;
+    if (master) master.checked = boxes.length > 0 && boxes.every((cb) => cb.checked);
+    return;
+  }
   // 交易 sheet BUY/SELL segmented 切换 → 显示/隐藏对应 panel + 买入性质 + 按钮文案
   const toggle = event.target.closest('[data-toggle="trade-panel"]');
   if (toggle) {

@@ -1197,6 +1197,21 @@ export function backtestStrategy(navHistory, strategyKey, initialAmount = 10000,
 }
 
 /**
+ * 一键应用最优方案：对比同一基金的普通/激进回测结果，返回业绩更好的方案 key。
+ * - 任一结果缺失 / ok:false（样本不足）→ null（跳过该基金）
+ * - 两者区间收益持平 → null（保持现状）
+ * 纯函数，供策略页「一键应用」批量决策使用。
+ */
+export function pickBestStrategyKey(normalResult, aggressiveResult) {
+  const n = normalResult && normalResult.ok === true && Number.isFinite(normalResult.totalReturnPct) ? normalResult : null;
+  const a = aggressiveResult && aggressiveResult.ok === true && Number.isFinite(aggressiveResult.totalReturnPct) ? aggressiveResult : null;
+  if (!n || !a) return null;
+  if (a.totalReturnPct > n.totalReturnPct) return 'AGGRESSIVE';
+  if (n.totalReturnPct > a.totalReturnPct) return 'NORMAL';
+  return null;
+}
+
+/**
  * 目标净值与观察基准（详情页「目标与观察」卡，纯函数）：
  * - 目标净值来自 targetBase（所选日期解析出的 {date, nav}）；旧数据仅有手输 targetNav 时回退（无日期）
  * - targetGapPct：距离目标净值的百分比差距 = (targetNav / 当前净值 − 1) × 100，

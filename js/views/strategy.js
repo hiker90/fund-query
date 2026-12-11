@@ -3,7 +3,7 @@
  */
 import { esc, fmtMoney, fmtPct, toneClass } from '../ui.js';
 import { STRATEGY_PRESETS, STRATEGY_KEYS } from '../strategy.js';
-import { field } from './shared.js';
+import { field, strategyCurrentLabel } from './shared.js';
 
 /** 策略回测卡模块态（不持久化）：选中的基金 / 方案 / 时间段 / 最近一次结果 */
 let backtestFundId = '';
@@ -114,10 +114,81 @@ function backtestCardHtml(funds) {
           ${field({ label: '开始日期', name: 'btStartDate', type: 'date', inputmode: 'none', value: backtestStartDate, min: minDate, max: maxDate })}
           ${field({ label: '结束日期', name: 'btEndDate', type: 'date', inputmode: 'none', value: backtestEndDate, min: minDate, max: maxDate })}
         </div>
-        <button class="btn secondary" type="button" data-action="run-backtest">运行回测</button>
+        <div class="bt-actions">
+          <button class="btn primary" type="button" data-action="run-backtest">运行回测</button>
+          <button class="btn ghost" type="button" data-action="auto-apply-best" title="按全部时间回测结果为每只基金应用更优方案">一键应用最优方案</button>
+        </div>
+        <p class="hint">一键应用：弹窗内对全部适用权益基金回测全部时间普通 / 激进方案，勾选后应用推荐策略；样本不足或持平的基金跳过。</p>
       </div>
       <div id="backtest-result">${backtestResultHtml(backtestResult)}</div>
     </section>`;
+}
+
+/** 一键应用：第一步介绍（点击「开始回测」后执行批量回测） */
+export function autoApplyIntroBody(eligibleCount) {
+  return `
+    <div class="form">
+      <p class="card-sub">将对 ${eligibleCount} 只适用权益基金分别回测全部时间的普通 / 激进方案，并按回测结果推荐每只基金收益更高的策略。</p>
+      <p class="hint-line">样本不足 20 天或两方案收益持平的基金会被跳过；应用后覆盖现有单基金策略设置。</p>
+      <button class="btn primary block" type="button" data-action="auto-apply-run">开始回测</button>
+    </div>`;
+}
+
+/** 一键应用：批量回测加载态 */
+export function autoApplyLoadingBody() {
+  return `
+    <div class="form">
+      <p class="card-empty">正在回测全部适用基金（普通 / 激进两轮），请稍候…</p>
+    </div>`;
+}
+
+/**
+ * 一键应用：回测结果复选列表（默认全选推荐项），提交应用推荐策略。
+ * results: [{ fund, normal, aggressive, best }]，best=null 的基金显示为跳过行。
+ */
+export function autoApplyResultSheetBody(results, defaultKey) {
+  const list = results || [];
+  const recommended = list.filter((r) => r.best);
+  const rows = list
+    .map((r) => {
+      const f = r.fund;
+      const name = esc(f.name || f.code);
+      const codeLine = `${esc(f.code)} · 当前：${esc(strategyCurrentLabel(f, defaultKey))}`;
+      if (!r.best) {
+        const reason = (r.normal && r.aggressive && r.normal.ok && r.aggressive.ok) ? '两方案收益持平' : '净值样本不足';
+        return `
+          <div class="pick-row is-skip">
+            <span class="pick-name">
+              <span class="pick-name-head"><b>${name}</b><span class="badge badge-flat">跳过</span></span>
+              <small>${codeLine} · ${reason}</small>
+            </span>
+          </div>`;
+      }
+      const rec = r.best === 'AGGRESSIVE' ? r.aggressive : r.normal;
+      const excess = rec.totalReturnPct - rec.buyHoldReturnPct;
+      return `
+        <label class="pick-row">
+          <input type="checkbox" name="applyIds" value="${esc(f.id)}:${r.best}" checked>
+          <span class="pick-name">
+            <span class="pick-name-head"><b>${name}</b><span class="badge badge-accent">推荐·${r.best === 'AGGRESSIVE' ? '激进' : '普通'}</span></span>
+            <small>回测收益 ${fmtPct(rec.totalReturnPct, { signed: true })} · 超额 <span class="${toneClass(excess)}">${fmtPct(excess, { signed: true })}</span> · ${codeLine}</small>
+          </span>
+        </label>`;
+    })
+    .join('');
+  const allChecked = recommended.length > 0;
+
+  return `
+    <form class="form" data-form="auto-apply-results">
+      <p class="card-sub">回测完成：${recommended.length} 只有推荐策略${list.length > recommended.length ? `，${list.length - recommended.length} 只跳过` : ''}。勾选基金后应用其推荐策略。</p>
+      <label class="pick-row pick-all">
+        <input type="checkbox" data-action="batch-apply-all" ${allChecked ? 'checked' : ''}>
+        <span class="pick-name"><b>全选</b></span>
+      </label>
+      ${rows}
+      <p class="hint-line">回测口径：全部时间 · 初始 10000 元 · 对比同期买入持有；应用后单只基金仍可在详情页单独修改。</p>
+      <button class="btn primary block" type="submit">应用推荐策略</button>
+    </form>`;
 }
 
 /** 可编辑策略卡：普通 / 激进，支持参数修改、恢复默认、选中全局默认 */
@@ -152,7 +223,20 @@ function presetCardEditable(key, preset, isCurrent) {
           <b>${label}方案</b>
           ${isCurrent ? '<span class="badge badge-accent">当前默认</span>' : ''}
         </label>
-        <button type="button" class="btn ghost tiny" data-action="reset-preset" data-key="${key}">恢复默认</button>
+        <div class="preset-head-actions">
+          <button type="button" class="icon-btn small" data-action="apply-preset-batch" data-key="${key}"
+            title="应用到持仓" aria-label="应用到持仓基金">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn small" data-action="reset-preset" data-key="${key}"
+            title="恢复默认" aria-label="恢复默认参数">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>
+            </svg>
+          </button>
+        </div>
       </header>
       <small class="preset-desc">${esc(desc)}</small>
 

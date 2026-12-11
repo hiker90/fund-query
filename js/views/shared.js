@@ -30,6 +30,14 @@ export function statusMeta(status) {
 export const ASSET_CLASS_LABELS = { EQUITY: '权益', BOND: '债券', GOLD: '黄金' };
 export const STRATEGY_LABELS = { NORMAL: '普通', AGGRESSIVE: '激进', NONE: '不启用', GLOBAL: '跟随全局' };
 
+/** 单基金当前策略生效文案：跟随全局（默认方案名）/ 普通 / 激进 / 不启用 */
+export function strategyCurrentLabel(fund, defaultKey) {
+  const cur = fund && fund.strategyOverride;
+  if (cur === 'NONE') return STRATEGY_LABELS.NONE;
+  if (cur === 'NORMAL' || cur === 'AGGRESSIVE') return STRATEGY_LABELS[cur];
+  return `跟随全局（${defaultKey === 'AGGRESSIVE' ? STRATEGY_LABELS.AGGRESSIVE : STRATEGY_LABELS.NORMAL}）`;
+}
+
 /** 锁定类基金的 badge 标签（替代「无策略」） */
 export const ASSET_KIND_LABELS = { BOND: '债券', GOLD: '黄金', OVERSEAS: '海外' };
 

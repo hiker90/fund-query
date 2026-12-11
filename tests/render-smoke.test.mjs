@@ -255,8 +255,51 @@ check('strategyPage：预置卡 + 回测卡 + 策略说明', () => {
   assert.match(html, /近3月/); // 时间段 chips
   assert.match(html, /自选/);
   assert.match(html, /data-bt-panel="dates" hidden/); // 非自选时段不显示日期面板
+  assert.match(html, /一键应用最优方案/); // 批量按回测结果应用
+  assert.match(html, /data-action="auto-apply-best"/);
   assert.match(html, /策略说明/);
   assert.match(html, /当前默认/);
+  // 预置卡批量应用入口（图标按钮）
+  assert.match(html, /data-action="apply-preset-batch"/);
+  assert.match(html, /aria-label="应用到持仓基金"/);
+  assert.match(html, /aria-label="恢复默认参数"/);
+});
+
+check('batchApplySheetBody：仅预勾选当前使用该方案的基金 + 全选联动', () => {
+  // 覆盖为 null（跟随全局）→ 不预勾选，「全选」也不勾选
+  const body = views.batchApplySheetBody('AGGRESSIVE', [fund], 'NORMAL');
+  assert.match(body, /batch-apply-strategy/);
+  assert.match(body, /data-key="AGGRESSIVE"/);
+  assert.match(body, /name="fundIds" value="fund-1"(?! checked)/); // 无 checked
+  assert.match(body, /data-action="batch-apply-all"(?! checked)/); // 全选未勾选
+  assert.match(body, /当前：跟随全局（普通）/);
+  // 已固定使用该方案 → 预勾选，且「全选」联动勾选
+  const bodyOn = views.batchApplySheetBody('AGGRESSIVE', [{ ...fund, strategyOverride: 'AGGRESSIVE' }], 'NORMAL');
+  assert.match(bodyOn, /name="fundIds" value="fund-1" checked/);
+  assert.match(bodyOn, /data-action="batch-apply-all" checked/);
+  const bodyOverride = views.batchApplySheetBody('NORMAL', [{ ...fund, strategyOverride: 'NONE' }], 'NORMAL');
+  assert.match(bodyOverride, /当前：不启用/);
+});
+
+check('autoApply 系列：介绍 / 加载 / 回测结果复选列表', () => {
+  assert.match(views.autoApplyIntroBody(2), /data-action="auto-apply-run"/);
+  assert.match(views.autoApplyIntroBody(2), /2 只适用权益基金/);
+  assert.match(views.autoApplyLoadingBody(), /正在回测/);
+  const okN = { ok: true, totalReturnPct: 12.3, buyHoldReturnPct: 8.1 };
+  const okA = { ok: true, totalReturnPct: 15.6, buyHoldReturnPct: 8.1 };
+  const results = [
+    { fund, normal: okN, aggressive: okA, best: 'AGGRESSIVE' },
+    { fund: { ...buildFund(), id: 'fund-2', code: '005827', name: '白银基金' }, normal: { ok: false, reason: 'x' }, aggressive: { ok: false, reason: 'x' }, best: null }
+  ];
+  const body = views.autoApplyResultSheetBody(results, 'NORMAL');
+  assert.match(body, /data-form="auto-apply-results"/);
+  assert.match(body, /name="applyIds" value="fund-1:AGGRESSIVE" checked/); // 默认全选推荐项
+  assert.match(body, /推荐·激进/);
+  assert.match(body, /回测收益 \+15\.60%/);
+  assert.match(body, /超额 /);
+  assert.match(body, /pick-row is-skip/); // 样本不足 → 跳过行无勾选
+  assert.match(body, /净值样本不足/);
+  assert.match(body, /应用推荐策略/);
 });
 
 check('strategyPage：回测结果汇总块（bt-summary / bt-triggers）', () => {

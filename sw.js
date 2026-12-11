@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fundpilot-v1.13.0';
+const CACHE_NAME = 'fundpilot-v1.14.0';
 const ASSETS = [
   './',
   './index.html',

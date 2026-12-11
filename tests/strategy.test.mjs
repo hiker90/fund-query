@@ -22,6 +22,7 @@ import {
   navChartPoints,
   NAV_CHART_GEO,
   nextSipDates,
+  pickBestStrategyKey,
   computeSipTrades,
   sipSyntheticTrade,
   recommendAssetScheme,
@@ -1197,6 +1198,18 @@ test('回测：时间段过滤（startDate/endDate 截取样本，自选区间�
   const badDate = backtestStrategy(series, 'NORMAL', 10000, undefined, { startDate: 'not-a-date' });
   assert.equal(badDate.ok, true);
   assert.equal(badDate.sampleSize, 30);
+});
+
+test('一键应用：pickBestStrategyKey 取收益更高方案，样本不足/持平返回 null', () => {
+  const okN = { ok: true, totalReturnPct: 8.5 };
+  const okA = { ok: true, totalReturnPct: 12.3 };
+  assert.equal(pickBestStrategyKey(okN, okA), 'AGGRESSIVE', '激进收益更高 → 激进');
+  assert.equal(pickBestStrategyKey(okA, okN), 'NORMAL', '参数顺序无关，取收益更高者');
+  assert.equal(pickBestStrategyKey({ ok: true, totalReturnPct: 5 }, { ok: true, totalReturnPct: 5 }), null, '收益持平 → null 保持现状');
+  assert.equal(pickBestStrategyKey({ ok: false, reason: 'x' }, okA), null, '普通方案样本不足 → null');
+  assert.equal(pickBestStrategyKey(okN, { ok: false, reason: 'x' }), null, '激进方案样本不足 → null');
+  assert.equal(pickBestStrategyKey(null, null), null, '结果缺失 → null');
+  assert.equal(pickBestStrategyKey({ ok: true, totalReturnPct: NaN }, okA), null, '非法收益值 → null');
 });
 
 test('回测：单日急跌破止损线 → 清仓离场，无补仓（补仓只在持仓时执行）', () => {
