@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_STRATEGY,
   DEFAULT_ASSET_TARGETS,
-  STRATEGY_PRESETS,
   backtestStrategy,
   classifyAssetClass,
   computeFundMetrics,
@@ -22,11 +21,12 @@ import {
   navChartPoints,
   NAV_CHART_GEO,
   nextSipDates,
-  pickBestStrategyKey,
+  optimizeStrategyParams,
   computeSipTrades,
   sipSyntheticTrade,
   recommendAssetScheme,
-  resolveStrategyByKey,
+  resolveFundStrategy,
+  sanitizeStrategyCustom,
   resolvePeakStartDate,
   resolveTradeNav,
   computePeriodReturn,
@@ -104,7 +104,7 @@ test('摊薄成本与原文示例一致：10000@1.000 + 1200@0.900 → 0.989', (
 test('补仓后规则线换锚：止损 0.870、止盈 1.187', () => {
   const fund = fundWith([buy('2026-01-01', 1, 10000), buy('2026-02-01', 0.9, 1200, { source: 'ADD' })]);
   fund.nav = 0.9;
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.avgCost, 11200 / (10000 + 1200 / 0.9), 1e-9, '平均成本');
   close(metrics.stopLossNav, metrics.avgCost * 0.88, 1e-9, '止损线');
   close(metrics.stopLossNav, 0.87, 1e-3, '止损线对照');
@@ -115,7 +115,7 @@ test('补仓后规则线换锚：止损 0.870、止盈 1.187', () => {
 test('下跌 6% 触发第一档补仓，未触发第二档', () => {
   const fund = fundWith([buy('2026-01-01', 1, 10000), buy('2026-02-01', 0.9, 1200, { source: 'ADD' })]);
   fund.nav = 0.94;
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.triggeredTiers.length, 1);
   assert.equal(metrics.triggeredTiers[0].index, 0);
   assert.equal(metrics.status, 'add');
@@ -124,7 +124,7 @@ test('下跌 6% 触发第一档补仓，未触发第二档', () => {
 
 test('补仓档位以底仓成本为锚，不随摊薄成本漂移', () => {
   const fund = fundWith([buy('2026-01-01', 1, 10000), buy('2026-02-01', 0.9, 1200, { source: 'ADD' })]);
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.baseCost, 1, 1e-9, '底仓成本');
   close(metrics.tierAnchor, 1, 1e-9, '档位锚');
   close(metrics.tiers[0].triggerNav, 0.95, 1e-9, '第一档触发净值');
@@ -172,7 +172,7 @@ test('移动止盈：峰值达到止盈线后回撤 8% 触发', () => {
       { date: '2026-11-01', nav: 1.18 }
     ]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.peakNav, 1.3, 1e-9, '峰值净值');
   close(metrics.trailingStopNav, 1.196, 1e-9, '移动止盈线');
   assert.equal(metrics.trailingArmed, true);
@@ -232,7 +232,7 @@ test('移动止盈：持久化峰值兜底 navHistory 滚动截断', () => {
     peakNav: 1.5,
     navHistory: [{ date: '2026-10-01', nav: 1.3 }]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.peakNav, 1.5, 1e-9, '峰值取持久化值');
   assert.equal(metrics.trailingArmed, true);
   close(metrics.trailingStopNav, 1.5 * 0.92, 1e-9, '止盈线基于持久化峰值');
@@ -240,7 +240,7 @@ test('移动止盈：持久化峰值兜底 navHistory 滚动截断', () => {
 
 test('止损触发状态', () => {
   const fund = fundWith([buy('2026-01-01', 1, 10000)], { nav: 0.87 });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.stopLossHit, true);
   assert.equal(metrics.status, 'stop');
 });
@@ -264,7 +264,7 @@ const profitSell = (date, nav) => ({
 test('止盈卖出后：净值仍在上方不再重复提示止盈', () => {
   // 买入 10000@1.0 → 止盈线 1.2；已按 1.25 卖出，当前净值仍 1.25 → 不再提示
   const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.25)], { nav: 1.25 });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.takeProfitHit, false, '卖出后不再触发止盈提示');
   assert.equal(metrics.takeProfitDone, true, '本轮止盈已执行');
   assert.notEqual(metrics.status, 'takeProfit');
@@ -279,7 +279,7 @@ test('止盈卖出后：净值回落至止盈线下方，重新进入新周期�
       { date: '2026-11-30', nav: 1.28 }
     ]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.takeProfitDone, false, '净值已回落后重置周期');
   assert.equal(metrics.takeProfitHit, true, '重新站上止盈线再次提示');
   assert.equal(metrics.status, 'takeProfit');
@@ -288,7 +288,7 @@ test('止盈卖出后：净值回落至止盈线下方，重新进入新周期�
 test('止盈周期：低于止盈线的卖出不计入已执行（如止损卖出）', () => {
   // 卖出价 1.1 < 止盈线 1.2，不视为止盈卖出；当前净值回到止盈线上方仍应提示
   const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.1)], { nav: 1.25 });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.takeProfitDone, false);
   assert.equal(metrics.takeProfitHit, true);
 });
@@ -296,7 +296,7 @@ test('止盈周期：低于止盈线的卖出不计入已执行（如止损卖�
 test('止盈周期：当前净值已回落至止盈线下方时立即重置（不等历史确认）', () => {
   // 卖出 1.25 后当前净值 1.15 已低于止盈线 1.2，即使历史无回落记录也重置
   const fund = fundWith([buy('2026-01-01', 1, 10000), profitSell('2026-11-20', 1.25)], { nav: 1.15 });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.takeProfitDone, false);
   assert.equal(metrics.takeProfitHit, false, '净值低于止盈线本身不触发');
 });
@@ -429,46 +429,47 @@ test('推荐方案：宏观数据缺失或指标缺失 → 平衡兜底', () => 
   assert.equal(rec.key, 'balanced');
 });
 
-// ===== 双预置策略 STRATEGY_PRESETS / resolveStrategyByKey =====
+// ===== 全局默认方案 DEFAULT_STRATEGY / resolveFundStrategy / sanitizeStrategyCustom =====
 
-test('预置方案：普通与激进参数符合预期，DEFAULT_STRATEGY = 普通', () => {
-  assert.equal(DEFAULT_STRATEGY, STRATEGY_PRESETS.NORMAL);
-  close(STRATEGY_PRESETS.NORMAL.stopLossPct, 12, 1e-9, '普通止损');
-  close(STRATEGY_PRESETS.NORMAL.takeProfitPct, 20, 1e-9, '普通止盈');
-  assert.equal(STRATEGY_PRESETS.NORMAL.addTiers[2].amount, 2800);
-  close(STRATEGY_PRESETS.AGGRESSIVE.stopLossPct, 8, 1e-9, '激进止损');
-  close(STRATEGY_PRESETS.AGGRESSIVE.takeProfitPct, 25, 1e-9, '激进止盈');
-  close(STRATEGY_PRESETS.AGGRESSIVE.takeProfitSellRatio, 50, 1e-9, '激进首层卖出');
-  close(STRATEGY_PRESETS.AGGRESSIVE.trailingStopPct, 10, 1e-9, '激进移动止盈');
-  close(STRATEGY_PRESETS.AGGRESSIVE.reserveAmount, 3000, 1e-9, '激进储备');
-  close(STRATEGY_PRESETS.AGGRESSIVE.reserveTriggerPct, 15, 1e-9, '激进储备触发');
-  close(STRATEGY_PRESETS.AGGRESSIVE.addPositionSellPct, 8, 1e-9, '激进了结');
+test('默认方案：工厂参数符合预期（只读全局默认）', () => {
+  close(DEFAULT_STRATEGY.stopLossPct, 12, 1e-9, '默认止损');
+  close(DEFAULT_STRATEGY.takeProfitPct, 20, 1e-9, '默认止盈');
+  close(DEFAULT_STRATEGY.takeProfitSellRatio, 40, 1e-9, '默认首层卖出');
+  close(DEFAULT_STRATEGY.trailingStopPct, 8, 1e-9, '默认移动止盈');
+  close(DEFAULT_STRATEGY.reserveAmount, 2400, 1e-9, '默认储备');
+  close(DEFAULT_STRATEGY.reserveTriggerPct, 20, 1e-9, '默认储备触发');
+  close(DEFAULT_STRATEGY.addPositionSellPct, 6, 1e-9, '默认了结');
   assert.deepEqual(
-    STRATEGY_PRESETS.AGGRESSIVE.addTiers.map((tier) => [tier.dropPct, tier.amount]),
-    [[4, 1500], [8, 2500], [12, 3500]]
+    DEFAULT_STRATEGY.addTiers.map((tier) => [tier.dropPct, tier.amount]),
+    [[5, 1200], [10, 2000], [15, 2800]]
   );
 });
 
-test('resolveStrategyByKey：NONE → null，覆盖优先，非法跟随全局', () => {
+test('resolveFundStrategy：NONE → null，单基金方案优先，其余回退全局默认', () => {
   // 不启用 → null（不计算任何规则线）
-  assert.equal(resolveStrategyByKey('NORMAL', 'NONE'), null);
-  assert.equal(resolveStrategyByKey('AGGRESSIVE', 'NONE'), null);
-  // 单基金覆盖优先于全局
-  assert.equal(resolveStrategyByKey('NORMAL', 'AGGRESSIVE'), STRATEGY_PRESETS.AGGRESSIVE);
-  assert.equal(resolveStrategyByKey('AGGRESSIVE', 'NORMAL'), STRATEGY_PRESETS.NORMAL);
-  // 覆盖为 null / 非法字符串 / undefined → 跟随全局
-  assert.equal(resolveStrategyByKey('AGGRESSIVE', null), STRATEGY_PRESETS.AGGRESSIVE);
-  assert.equal(resolveStrategyByKey('AGGRESSIVE', 'oops'), STRATEGY_PRESETS.AGGRESSIVE);
-  assert.equal(resolveStrategyByKey('NORMAL', undefined), STRATEGY_PRESETS.NORMAL);
-  // 全局缺省 / 非法 → 普通兜底
-  assert.equal(resolveStrategyByKey(null, null), STRATEGY_PRESETS.NORMAL);
-  assert.equal(resolveStrategyByKey({}, null), STRATEGY_PRESETS.NORMAL);
+  assert.equal(resolveFundStrategy({ strategyOverride: 'NONE' }), null);
+  assert.equal(resolveFundStrategy(null), null);
+  // 单基金方案（strategyCustom）优先于全局默认，字段合并到工厂默认之上
+  const custom = resolveFundStrategy({ strategyCustom: { stopLossPct: 9, addTiers: [{ dropPct: 6, amount: 1500 }] } });
+  close(custom.stopLossPct, 9, 1e-9, '单基金止损生效');
+  close(custom.takeProfitPct, DEFAULT_STRATEGY.takeProfitPct, 1e-9, '缺字段回退默认');
+  assert.deepEqual(custom.addTiers, [{ dropPct: 6, amount: 1500 }], '单基金档位整体生效');
+  // 覆盖为 null / 非法字符串 / 缺失 → 全局默认
+  assert.deepEqual(resolveFundStrategy({}), DEFAULT_STRATEGY);
+  assert.deepEqual(resolveFundStrategy({ strategyOverride: 'oops' }), DEFAULT_STRATEGY);
+  // 非法/空 strategyCustom → 全局默认
+  assert.deepEqual(resolveFundStrategy({ strategyCustom: {} }), DEFAULT_STRATEGY);
+  assert.deepEqual(resolveFundStrategy({ strategyCustom: 'x' }), DEFAULT_STRATEGY);
 });
 
-test('resolveStrategyByKey：旧对象型全局模板按 stopLossPct 映射', () => {
-  assert.equal(resolveStrategyByKey({ stopLossPct: 10 }, null), STRATEGY_PRESETS.AGGRESSIVE);
-  assert.equal(resolveStrategyByKey({ stopLossPct: 10.5 }, null), STRATEGY_PRESETS.NORMAL);
-  assert.equal(resolveStrategyByKey({ takeProfitPct: 30 }, null), STRATEGY_PRESETS.NORMAL); // 缺 stopLossPct → NORMAL
+test('sanitizeStrategyCustom：非法字段丢弃、无有效字段返回 null', () => {
+  assert.equal(sanitizeStrategyCustom(null), null);
+  assert.equal(sanitizeStrategyCustom({}), null);
+  assert.equal(sanitizeStrategyCustom({ stopLossPct: 'abc' }), null, '无有效字段 → null');
+  const merged = sanitizeStrategyCustom({ stopLossPct: -5, takeProfitPct: 30, addTiers: [{ dropPct: 0, amount: 100 }, { dropPct: 7, amount: 800 }] });
+  close(merged.stopLossPct, DEFAULT_STRATEGY.stopLossPct, 1e-9, '负数非法 → 默认');
+  close(merged.takeProfitPct, 30, 1e-9, '合法字段生效');
+  assert.deepEqual(merged.addTiers, [{ dropPct: 7, amount: 800 }], '非法档位丢弃');
 });
 
 test('NONE 覆盖：不计算规则线、状态为 none、档位为空、不提示了结', () => {
@@ -476,7 +477,7 @@ test('NONE 覆盖：不计算规则线、状态为 none、档位为空、不提�
     nav: 0.85,
     strategyOverride: 'NONE'
   });
-  const metrics = computeFundMetrics(fund, 'NORMAL');
+  const metrics = computeFundMetrics(fund);
   assert.equal(metrics.strategy, null);
   assert.equal(metrics.status, 'none');
   close(metrics.stopLossNav, 0, 1e-9, '无止损线');
@@ -488,12 +489,15 @@ test('NONE 覆盖：不计算规则线、状态为 none、档位为空、不提�
   assert.ok(metrics.addBatches.every((batch) => batch.suggestClose === false));
 });
 
-test('单基金覆盖为激进：止损线与档位随预置变化（全局仍为普通）', () => {
-  const fund = fundWith([buy('2026-01-01', 1, 10000)], { nav: 0.96, strategyOverride: 'AGGRESSIVE' });
-  const metrics = computeFundMetrics(fund, 'NORMAL');
-  assert.equal(metrics.strategy, STRATEGY_PRESETS.AGGRESSIVE);
-  close(metrics.stopLossNav, 0.92, 1e-6, '激进止损 8%');
-  close(metrics.tiers[0].triggerNav, 0.96, 1e-6, '激进第一档 4%');
+test('单基金方案：止损线与档位随 strategyCustom 变化（全局仍为默认）', () => {
+  const fund = fundWith([buy('2026-01-01', 1, 10000)], {
+    nav: 0.96,
+    strategyCustom: { stopLossPct: 8, addTiers: [{ dropPct: 4, amount: 1500 }, { dropPct: 8, amount: 2500 }, { dropPct: 12, amount: 3500 }] }
+  });
+  const metrics = computeFundMetrics(fund);
+  close(metrics.strategy.stopLossPct, 8, 1e-9, '单基金止损 8%');
+  close(metrics.stopLossNav, 0.92, 1e-6, '止损线随单基金方案');
+  close(metrics.tiers[0].triggerNav, 0.96, 1e-6, '第一档 4%');
 });
 
 // ===== 当日买入口径（成交净值计市值，不参与当日涨跌） =====
@@ -507,7 +511,7 @@ test('当日买入：市值按成交净值计，不参与当日涨跌', () => {
     nav: 0.95,
     navDate: '2026-11-18'
   });
-  const metrics = computeFundMetrics(fund, 'NORMAL');
+  const metrics = computeFundMetrics(fund);
   close(metrics.position.shares, 15000, 1e-6, '总份额含今日买入');
   // 已结算份额 10000 × 0.95 + 今日买入 5000 × 成交净值 1.0 = 14500
   close(metrics.marketValue, 14500, 1e-6, '今日买入按成交净值计市值');
@@ -519,7 +523,7 @@ test('当日买入：净值更新为今日收盘后与整体口径一致', () =>
     nav: 1,
     navDate: todayIso
   });
-  const metrics = computeFundMetrics(fund, 'NORMAL');
+  const metrics = computeFundMetrics(fund);
   close(metrics.marketValue, 15000, 1e-6, '今日收盘净值 = 成交净值');
   close(metrics.holdingPnl, 0, 1e-6, '今日买入份额无盈亏');
 });
@@ -527,7 +531,7 @@ test('当日买入：净值更新为今日收盘后与整体口径一致', () =>
 test('当日买入：shares 缺失时按 amount/nav 推导市值', () => {
   const trade = { id: 't1', type: 'BUY', date: todayIso, nav: 2, amount: 4000, shares: 0, fee: 0, source: 'BASE', closed: false };
   const fund = fundWith([buy('2026-01-01', 1, 10000), trade], { nav: 1.9, navDate: '2026-11-18' });
-  const metrics = computeFundMetrics(fund, 'NORMAL');
+  const metrics = computeFundMetrics(fund);
   // 已结算 10000 × 1.9 + 今日买入 2000 份 × 成交净值 2 = 23000
   close(metrics.marketValue, 23000, 1e-6, 'shares 缺失按 amount/nav 推导');
 });
@@ -544,7 +548,7 @@ test('当日盈亏：按上一交易日净值差 × 已结算份额计算', () =
       { date: '2026-11-20', nav: 1.05 }
     ]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.prevNav, 1.0, 1e-9, '上一交易日净值');
   close(metrics.todayPnl, 500, 1e-6, '当日盈亏');
   close(metrics.todayBase, 10000, 1e-6, '当日盈亏基准');
@@ -560,7 +564,7 @@ test('当日盈亏：当日买入份额不参与当日涨跌', () => {
       { date: todayIso, nav: 1.05 }
     ]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.todayPnl, 500, 1e-6, '只算已结算份额的当日盈亏');
 });
 
@@ -571,7 +575,7 @@ test('当日盈亏：无上一交易日净值时不计算（返回 0）', () => 
     navDate: '2026-11-20',
     navHistory: [{ date: '2026-11-20', nav: 1.05 }]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.todayPnl, 0, 1e-9, '缺失基准不计算');
   close(metrics.todayBase, 0, 1e-9, '基准为 0');
 });
@@ -585,7 +589,7 @@ test('当日盈亏：空仓基金不产生当日盈亏', () => {
       { date: '2026-11-20', nav: 1.05 }
     ]
   });
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.todayPnl, 0, 1e-9, '无持仓当日盈亏为 0');
 });
 
@@ -857,8 +861,8 @@ test('迁移 v4：FTYPE 含黄金/债券优先于原大类', () => {
   assert.equal(migrated.funds[1].assetClass, 'BOND');
 });
 
-test('迁移 v6：VERSION === 6 且幂等（同一数据重复迁移 deepEqual）', () => {
-  assert.equal(VERSION, 6);
+test('迁移 v6+：VERSION ≥ 6 且幂等（同一数据重复迁移 deepEqual）', () => {
+  assert.ok(VERSION >= 6);
   const raw = {
     version: 3,
     funds: [
@@ -1158,7 +1162,7 @@ function closeTo(actual, expected, tol = 0.01, label = '') {
 }
 
 test('回测：样本不足 20 天 → ok:false', () => {
-  const result = backtestStrategy(navSeries(Array.from({ length: 10 }, () => 1)), 'NORMAL');
+  const result = backtestStrategy(navSeries(Array.from({ length: 10 }, () => 1)), DEFAULT_STRATEGY);
   assert.equal(result.ok, false);
   assert.ok(result.reason.includes('样本不足'));
 });
@@ -1167,11 +1171,11 @@ test('回测：时间段过滤（startDate/endDate 截取样本，自选区间�
   // 30 天全为 1 的序列（无触发）；截取后 20 天 → 总收益 0、买入持有 0，样本区间反映截取
   const values = Array.from({ length: 30 }, () => 1);
   const series = navSeries(values); // 2026-01-01 ~ 2026-01-30
-  const full = backtestStrategy(series, 'NORMAL');
+  const full = backtestStrategy(series, DEFAULT_STRATEGY);
   assert.equal(full.ok, true);
   assert.equal(full.sampleSize, 30);
 
-  const sliced = backtestStrategy(series, 'NORMAL', 10000, undefined, {
+  const sliced = backtestStrategy(series, DEFAULT_STRATEGY, 10000, {
     startDate: '2026-01-05',
     endDate: '2026-01-24'
   });
@@ -1183,40 +1187,28 @@ test('回测：时间段过滤（startDate/endDate 截取样本，自选区间�
   closeTo(sliced.buyHoldReturnPct, 0, 0.01, '平盘序列买入持有');
 
   // 只传其一也生效：仅 endDate（截取后仍 ≥20 个样本）
-  const endOnly = backtestStrategy(series, 'NORMAL', 10000, undefined, { endDate: '2026-01-25' });
+  const endOnly = backtestStrategy(series, DEFAULT_STRATEGY, 10000, { endDate: '2026-01-25' });
   assert.equal(endOnly.ok, true);
   assert.equal(endOnly.sampleSize, 25, '仅 endDate 截取');
 
   // 区间内样本 < 20 → ok:false，提示语区分时间段
-  const tooShort = backtestStrategy(series, 'NORMAL', 10000, undefined, {
+  const tooShort = backtestStrategy(series, DEFAULT_STRATEGY, 10000, {
     startDate: '2026-01-25'
   });
   assert.equal(tooShort.ok, false);
   assert.ok(tooShort.reason.includes('时间段'), '提示所选时间段样本不足');
 
   // 非法日期字符串 → 忽略过滤，等同全区间
-  const badDate = backtestStrategy(series, 'NORMAL', 10000, undefined, { startDate: 'not-a-date' });
+  const badDate = backtestStrategy(series, DEFAULT_STRATEGY, 10000, { startDate: 'not-a-date' });
   assert.equal(badDate.ok, true);
   assert.equal(badDate.sampleSize, 30);
-});
-
-test('一键应用：pickBestStrategyKey 取收益更高方案，样本不足/持平返回 null', () => {
-  const okN = { ok: true, totalReturnPct: 8.5 };
-  const okA = { ok: true, totalReturnPct: 12.3 };
-  assert.equal(pickBestStrategyKey(okN, okA), 'AGGRESSIVE', '激进收益更高 → 激进');
-  assert.equal(pickBestStrategyKey(okA, okN), 'NORMAL', '参数顺序无关，取收益更高者');
-  assert.equal(pickBestStrategyKey({ ok: true, totalReturnPct: 5 }, { ok: true, totalReturnPct: 5 }), null, '收益持平 → null 保持现状');
-  assert.equal(pickBestStrategyKey({ ok: false, reason: 'x' }, okA), null, '普通方案样本不足 → null');
-  assert.equal(pickBestStrategyKey(okN, { ok: false, reason: 'x' }), null, '激进方案样本不足 → null');
-  assert.equal(pickBestStrategyKey(null, null), null, '结果缺失 → null');
-  assert.equal(pickBestStrategyKey({ ok: true, totalReturnPct: NaN }, okA), null, '非法收益值 → null');
 });
 
 test('回测：单日急跌破止损线 → 清仓离场，无补仓（补仓只在持仓时执行）', () => {
   // 首日 1.0 全仓买入 10000 元 = 10000 份；次日 0.85 ≤ 止损线 0.88 → 按 0.85 清仓
   const values = [1.0, 0.85];
   while (values.length < 20) values.push(0.85);
-  const result = backtestStrategy(navSeries(values), 'NORMAL');
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
   assert.equal(result.ok, true);
   assert.equal(result.counts.stopLoss, 1);
   assert.equal(result.counts.addBuys, 0);
@@ -1232,7 +1224,7 @@ test('回测：单日急跌破止损线 → 清仓离场，无补仓（补仓只
 test('回测：单边上涨 → 首次达止盈线卖出 40%，峰值回撤未达不触发移动止盈', () => {
   // 1.0 起步每日 +0.02：day10 nav=1.2 触发止盈卖 4000 份×1.2=4800 元，剩 6000 份；末值 1.38
   const values = Array.from({ length: 20 }, (_, i) => 1.0 + 0.02 * i);
-  const result = backtestStrategy(navSeries(values), 'NORMAL');
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
   assert.equal(result.counts.takeProfit, 1);
   assert.equal(result.counts.trailing, 0);
   assert.equal(result.counts.addBuys, 0);
@@ -1248,7 +1240,7 @@ test('回测：先跌 5%/10% 再反弹 → 两档补仓、成本摊低、收益�
     1.0, 0.98, 0.95, 0.92, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9,
     0.92, 0.95, 0.98, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
   ];
-  const result = backtestStrategy(navSeries(values), 'NORMAL');
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
   assert.equal(result.counts.addBuys, 2);
   assert.equal(result.counts.stopLoss, 0);
   closeTo(result.addTotalAmount, 3200, 0.01, 'addTotalAmount');
@@ -1261,14 +1253,14 @@ test('回测：先跌 5%/10% 再反弹 → 两档补仓、成本摊低、收益�
 
 test('回测：缓幅震荡无信号 → 策略收益 ≈ 买入持有，触发次数全零', () => {
   const values = Array.from({ length: 20 }, (_, i) => 1.0 + 0.002 * i); // 缓涨至 1.038
-  const result = backtestStrategy(navSeries(values), 'NORMAL');
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
   assert.deepEqual(result.counts, { stopLoss: 0, takeProfit: 0, trailing: 0, addBuys: 0 });
   closeTo(result.totalReturnPct, result.buyHoldReturnPct, 0.01, 'totalReturnPct vs buyHold');
 });
 
 test('回测：逐日缓跌至 0.8784 → 5%/10% 两档补仓后成本换锚，止损线降至未触发', () => {
   const values = Array.from({ length: 20 }, (_, i) => 1.0 - 0.0064 * i); // 末值 0.8784
-  const result = backtestStrategy(navSeries(values), 'NORMAL');
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
   assert.equal(result.counts.addBuys, 2);
   assert.equal(result.counts.stopLoss, 0);
   closeTo(result.addTotalAmount, 3200, 0.01, 'addTotalAmount');
@@ -1282,16 +1274,16 @@ test('回测：逐日缓跌至 0.8784 → 5%/10% 两档补仓后成本换锚，�
   );
 });
 
-test('回测：非法策略 key 兜底普通方案；脏数据（null/负值/格式错）被过滤', () => {
+test('回测：非法策略输入兜底默认方案；脏数据（null/负值/格式错）被过滤', () => {
   const values = Array.from({ length: 23 }, (_, i) => 1.0 + 0.002 * i);
   const series = navSeries(values);
   series[3] = null;
   series[5] = { date: 'bad-date', nav: 1.0 };
   series[7] = { date: '2026-01-08', nav: -1 };
-  const r1 = backtestStrategy(series, 'BOGUS_KEY');
+  const r1 = backtestStrategy(series, 'BAD_STRATEGY');
   assert.equal(r1.ok, true);
   assert.equal(r1.sampleSize, 20); // 23 − 3 条脏数据
-  const r2 = backtestStrategy([null, { date: 'x', nav: 0 }], 'NORMAL');
+  const r2 = backtestStrategy([null, { date: 'x', nav: 0 }], DEFAULT_STRATEGY);
   assert.equal(r2.ok, false);
 });
 
@@ -1358,7 +1350,7 @@ test('computeFundMetrics：债券/黄金/海外基金策略强制锁定为 null�
     ['GOLD', 'ETF联接-黄金', 'GOLD'],
     ['EQUITY', '指数型-海外股票', 'OVERSEAS']
   ]) {
-    const metrics = computeFundMetrics(lockedFund(assetClass, ftype, 'AGGRESSIVE'), 'NORMAL');
+    const metrics = computeFundMetrics(lockedFund(assetClass, ftype, 'AGGRESSIVE'));
     assert.equal(metrics.assetKind, kind, kind);
     assert.equal(metrics.strategy, null, `${kind} 应无策略`);
     assert.equal(metrics.status, 'none', `${kind} 状态应为 none`);
@@ -1367,7 +1359,7 @@ test('computeFundMetrics：债券/黄金/海外基金策略强制锁定为 null�
     assert.equal(metrics.nearStop, false);
   }
   // EQUITY 不受影响：跟随全局 NORMAL
-  const equity = computeFundMetrics(lockedFund('EQUITY', '指数型-股票'), 'NORMAL');
+  const equity = computeFundMetrics(lockedFund('EQUITY', '指数型-股票'));
   assert.equal(equity.assetKind, 'EQUITY');
   assert.ok(equity.strategy);
 });
@@ -1482,73 +1474,69 @@ test('估值水平：样本不足 20 / 空 / 非法输入 / 非法当前值 → 
   assert.equal(computeValuationLevel([0, Number.NaN, 1, 2, 3]), null);
 });
 
-// ===== store.normalizeState 策略迁移（version 2/3 兼容、幂等） =====
+// ===== store.normalizeState 策略迁移（v7：移除预置与全局 OPTIMAL，单基金 strategyCustom） =====
 
-test('迁移：旧对象型 defaultStrategy 按 stopLossPct ≤10 映射为预置 key', () => {
-  const aggressive = normalizeState({
-    version: 2,
-    settings: { defaultStrategy: { stopLossPct: 8, takeProfitPct: 30, addTiers: [{ dropPct: 4, amount: 1500 }] } },
-    funds: []
-  });
-  assert.equal(aggressive.settings.defaultStrategy, 'AGGRESSIVE');
-  assert.equal(aggressive.version, VERSION);
-
-  const normal = normalizeState({
-    version: 2,
-    settings: { defaultStrategy: { stopLossPct: 12, takeProfitPct: 20 } },
-    funds: []
-  });
-  assert.equal(normal.settings.defaultStrategy, 'NORMAL');
-});
-
-test('迁移：字段缺失/非法/NONE 的全局策略 → NORMAL，新 key 保留', () => {
-  assert.equal(normalizeState({ version: 2, settings: { defaultStrategy: {} }, funds: [] }).settings.defaultStrategy, 'NORMAL');
-  assert.equal(normalizeState({ version: 2, settings: {}, funds: [] }).settings.defaultStrategy, 'NORMAL');
-  assert.equal(normalizeState({ version: 2, settings: null, funds: [] }).settings.defaultStrategy, 'NORMAL');
-  assert.equal(normalizeState({ version: 3, settings: { defaultStrategy: 'NONE' }, funds: [] }).settings.defaultStrategy, 'NORMAL');
-  assert.equal(normalizeState({ version: 3, settings: { defaultStrategy: 'oops' }, funds: [] }).settings.defaultStrategy, 'NORMAL');
-  assert.equal(normalizeState({ version: 3, settings: { defaultStrategy: 'AGGRESSIVE' }, funds: [] }).settings.defaultStrategy, 'AGGRESSIVE');
-});
-
-test('迁移：fund 级覆盖（对象/空对象/null/NONE/合法与非法字符串）', () => {
+test('迁移：settings.defaultStrategy / settings.strategies 移除，version 升级', () => {
   const state = normalizeState({
-    version: 2,
-    settings: { defaultStrategy: { stopLossPct: 12 } },
+    version: 6,
+    settings: {
+      defaultStrategy: 'AGGRESSIVE',
+      strategies: { NORMAL: { stopLossPct: 12 }, AGGRESSIVE: { stopLossPct: 8 }, OPTIMAL: null }
+    },
+    funds: []
+  });
+  assert.equal(state.settings.defaultStrategy, undefined, 'defaultStrategy 已移除');
+  assert.equal(state.settings.strategies, undefined, 'strategies 已移除');
+  assert.equal(state.version, VERSION);
+});
+
+test('迁移：fund 级覆盖（对象/OPTIMAL/NONE/预置字符串/非法）→ strategyCustom / null / NONE', () => {
+  const state = normalizeState({
+    version: 6,
+    settings: { strategies: { OPTIMAL: { stopLossPct: 9, addTiers: [{ dropPct: 6, amount: 1500 }] } } },
     funds: [
-      { id: 'a', code: '000001', strategyOverride: { stopLossPct: 10, takeProfitPct: 30 } }, // 对象 → AGGRESSIVE
-      { id: 'b', code: '000002', strategyOverride: {} }, // 空对象 → null 跟随全局
-      { id: 'c', code: '000003', strategyOverride: null }, // null → null
-      { id: 'd', code: '000004', strategyOverride: 'NONE' }, // NONE 保留
-      { id: 'e', code: '000005', strategyOverride: 'AGGRESSIVE' }, // 合法字符串保留
-      { id: 'f', code: '000006', strategyOverride: 'oops' }, // 非法字符串 → null
+      { id: 'a', code: '000001', strategyOverride: { stopLossPct: 10, takeProfitPct: 30 } }, // 旧对象型 → strategyCustom
+      { id: 'b', code: '000002', strategyOverride: 'OPTIMAL' }, // OPTIMAL → strategyCustom = 旧全局 OPTIMAL
+      { id: 'c', code: '000003', strategyOverride: 'NONE' }, // NONE 保留
+      { id: 'd', code: '000004', strategyOverride: 'NORMAL' }, // 预置字符串 → null 跟随全局
+      { id: 'e', code: '000005', strategyOverride: 'oops' }, // 非法字符串 → null
+      { id: 'f', code: '000006', strategyCustom: { stopLossPct: 7 } }, // 已有 strategyCustom 为权威
       { id: 'g', code: '000007' } // 缺失 → null
     ]
   });
-  const overrideOf = (id) => state.funds.find((fund) => fund.id === id).strategyOverride;
-  assert.equal(overrideOf('a'), 'AGGRESSIVE');
-  assert.equal(overrideOf('b'), null);
-  assert.equal(overrideOf('c'), null);
-  assert.equal(overrideOf('d'), 'NONE');
-  assert.equal(overrideOf('e'), 'AGGRESSIVE');
-  assert.equal(overrideOf('f'), null);
-  assert.equal(overrideOf('g'), null);
+  const fundOf = (id) => state.funds.find((fund) => fund.id === id);
+  assert.equal(fundOf('a').strategyOverride, null);
+  close(fundOf('a').strategyCustom.stopLossPct, 10, 1e-9, '对象型覆盖转单基金方案');
+  close(fundOf('a').strategyCustom.takeProfitPct, 30, 1e-9, '对象型覆盖字段保留');
+  assert.equal(fundOf('b').strategyOverride, null);
+  close(fundOf('b').strategyCustom.stopLossPct, 9, 1e-9, 'OPTIMAL 覆盖转单基金方案（寻优参数不丢失）');
+  assert.deepEqual(fundOf('b').strategyCustom.addTiers, [{ dropPct: 6, amount: 1500 }]);
+  assert.equal(fundOf('c').strategyOverride, 'NONE', '不启用保留');
+  assert.equal(fundOf('d').strategyOverride, null, '预置 key → 跟随全局');
+  assert.equal(fundOf('e').strategyOverride, null);
+  assert.equal(fundOf('f').strategyOverride, null);
+  close(fundOf('f').strategyCustom.stopLossPct, 7, 1e-9, '已有 strategyCustom 为权威');
+  assert.equal(fundOf('g').strategyCustom, null);
 });
 
-test('迁移：幂等（对迁移结果重复 normalize 完全一致）', () => {
+test('迁移：策略迁移幂等（对迁移结果重复 normalize 完全一致）', () => {
   const raw = {
-    version: 2,
-    settings: { defaultStrategy: { stopLossPct: 9, takeProfitPct: 25 } },
+    version: 6,
+    settings: { strategies: { OPTIMAL: { stopLossPct: 9, takeProfitPct: 25 } } },
     funds: [
-      { id: 'a', code: '000001', strategyOverride: { stopLossPct: 11 }, trades: [buy('2026-01-01', 1, 1000)] },
-      { id: 'b', code: '000002', strategyOverride: 'NONE' }
+      { id: 'a', code: '000001', strategyOverride: 'OPTIMAL', trades: [buy('2026-01-01', 1, 1000)] },
+      { id: 'b', code: '000002', strategyOverride: 'NONE' },
+      { id: 'c', code: '000003', strategyOverride: 'AGGRESSIVE' }
     ]
   };
   const once = normalizeState(raw);
   const twice = normalizeState(JSON.parse(JSON.stringify(once)));
   assert.deepEqual(twice, once);
-  assert.equal(once.settings.defaultStrategy, 'AGGRESSIVE');
-  assert.equal(once.funds[0].strategyOverride, 'NORMAL'); // stopLossPct 11 > 10 → NORMAL
+  assert.equal(once.funds[0].strategyOverride, null);
+  close(once.funds[0].strategyCustom.stopLossPct, 9, 1e-9, 'OPTIMAL → strategyCustom');
   assert.equal(once.funds[1].strategyOverride, 'NONE');
+  assert.equal(once.funds[2].strategyOverride, null);
+  assert.equal(once.funds[2].strategyCustom, null, '预置覆盖迁移后跟随全局');
 });
 
 /* ============================ 交易暂存（pending） ============================ */
@@ -1653,7 +1641,7 @@ test('computeFundMetrics：暂存买入不参与当日买入市值与持仓', ()
   ]);
   fund.nav = 1.1;
   fund.navDate = '2026-11-25';
-  const metrics = computeFundMetrics(fund, DEFAULT_STRATEGY);
+  const metrics = computeFundMetrics(fund);
   close(metrics.position.cost, 10000, 1e-9, '持仓成本不含暂存');
   close(metrics.marketValue, 11000, 1e-6, '市值不含暂存买入');
 });
@@ -1739,6 +1727,102 @@ test('storageUsage：超 80% 配额告警', () => {
   const usage = storageUsage(big);
   assert.equal(usage.warn, true, '超 4MB 告警');
   assert.ok(usage.bytes >= 5 * 1024 * 1024);
+});
+
+// ===== 回测风险收益指标（年化 / 夏普 / Calmar）=====
+
+test('回测：新增年化/夏普/Calmar/tradeCount 字段，平盘序列年化≈0', () => {
+  // 40 天净值恒为 1 → 无波动无收益：年化 0、夏普 0、Calmar 0、触发 0 次
+  const values = Array.from({ length: 40 }, () => 1);
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
+  assert.equal(result.ok, true);
+  closeTo(result.annualizedReturnPct, 0, 0.01, '平盘序列年化');
+  assert.equal(result.sharpe, 0, '零波动夏普为 0');
+  assert.equal(result.calmar, 0, '零回撤 Calmar 为 0');
+  assert.equal(result.tradeCount, 0, '无触发次数');
+});
+
+test('回测：上涨序列年化为正、Calmar = 年化 ÷ 最大回撤', () => {
+  // 60 天每日 +0.5% → 单边上涨无回撤触发；totalReturnPct > 0、年化 > 0
+  const values = Array.from({ length: 60 }, (_, i) => +(1 * Math.pow(1.005, i)).toFixed(6));
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
+  assert.equal(result.ok, true);
+  assert.ok(result.annualizedReturnPct > 0, '上涨序列年化为正');
+  assert.ok(result.maxDrawdownPct >= 0);
+  if (result.maxDrawdownPct > 0) {
+    closeTo(result.calmar, result.annualizedReturnPct / result.maxDrawdownPct, 0.01, 'Calmar 口径');
+  }
+});
+
+// ===== 单基金方案（寻优保存 → strategyCustom 解析 / 迁移） =====
+
+test('单基金方案：strategyCustom 解析取寻优参数，缺字段回退全局默认', () => {
+  const optimal = { stopLossPct: 9, takeProfitPct: 22, takeProfitSellRatio: 35, trailingStopPct: 7, addTiers: [{ dropPct: 6, amount: 1500 }] };
+  const resolved = resolveFundStrategy({ strategyCustom: optimal });
+  assert.equal(resolved.stopLossPct, 9, '单基金方案生效');
+  assert.equal(resolved.addTiers[0].dropPct, 6, '寻优保存的补仓档位生效');
+
+  const fallback = resolveFundStrategy({ strategyCustom: null });
+  assert.equal(fallback.stopLossPct, DEFAULT_STRATEGY.stopLossPct, '未保存 → 全局默认方案');
+
+  const noCustom = resolveFundStrategy({});
+  assert.equal(noCustom.stopLossPct, DEFAULT_STRATEGY.stopLossPct, '无单基金方案 → 工厂默认');
+});
+
+test('单基金方案：store 迁移幂等（strategyCustom 已存在为权威、非法清洗）', () => {
+  const state = normalizeState({
+    version: VERSION,
+    funds: [
+      { id: 'a', code: '000001', name: 'A', strategyCustom: { stopLossPct: 9, addTiers: [{ dropPct: 6, amount: 1500 }] } },
+      { id: 'b', code: '000002', name: 'B', strategyCustom: { stopLossPct: 'bad' } }
+    ],
+    settings: { strategies: { OPTIMAL: { stopLossPct: 11 } } }
+  });
+  close(state.funds[0].strategyCustom.stopLossPct, 9, 1e-9, '合法方案保留');
+  assert.deepEqual(state.funds[0].strategyCustom.addTiers, [{ dropPct: 6, amount: 1500 }]);
+  assert.equal(state.funds[1].strategyCustom, null, '无有效字段的方案清 null（不静默种子默认参数）');
+  assert.equal(state.settings.strategies, undefined, '全局 OPTIMAL 不再落库');
+
+  const again = normalizeState(state);
+  assert.deepEqual(again, state, '重复 normalize 幂等');
+});
+
+// ===== 参数寻优 optimizeStrategyParams =====
+
+test('寻优：网格回测产出 top-N 候选，按 Calmar 降序、参数落在网格内', () => {
+  // 120 天先跌后涨路径：会产生补仓/止盈触发差异
+  const values = [];
+  for (let i = 0; i < 60; i++) values.push(+(1 * Math.pow(0.99, i + 1)).toFixed(6));
+  for (let i = 0; i < 60; i++) values.push(+(values[59] * Math.pow(1.008, i + 1)).toFixed(6));
+  const result = optimizeStrategyParams(navSeries(values));
+  assert.equal(result.ok, true);
+  assert.ok(result.candidates.length > 0 && result.candidates.length <= 5, 'top-N ≤ 5');
+  assert.equal(result.totalCombos, 192, '网格组合数 4×4×4×3');
+  for (let i = 1; i < result.candidates.length; i++) {
+    assert.ok(
+      result.candidates[i - 1].calmar >= result.candidates[i].calmar,
+      '按 Calmar 降序'
+    );
+  }
+  const gridStop = [8, 10, 12, 15];
+  result.candidates.forEach((c) => {
+    assert.ok(gridStop.includes(c.params.stopLossPct), '止损参数落在网格内');
+    assert.ok(Array.isArray(c.params.addTiers) && c.params.addTiers.length === 3, '补仓档位沿用普通方案 3 档');
+    assert.ok(c.sampleSize >= 20);
+  });
+});
+
+test('寻优：样本不足 ok:false；回撤约束全不满足时 relaxed 放宽', () => {
+  const short = optimizeStrategyParams(navSeries(Array.from({ length: 10 }, () => 1)), null);
+  assert.equal(short.ok, false);
+  assert.ok(short.reason.includes('样本不足'));
+
+  // 崩盘序列（每日 -1.2%）→ 止损清仓后躺平，多数组合回撤可控，但约束用极低阈值触发 relaxed
+  const crash = Array.from({ length: 40 }, (_, i) => +(1 * Math.pow(0.988, i + 1)).toFixed(6));
+  const strict = optimizeStrategyParams(navSeries(crash), null, { maxDrawdownLimit: 0.001 });
+  assert.equal(strict.ok, true);
+  assert.equal(strict.relaxed, true, '无组合满足回撤约束 → relaxed');
+  assert.ok(strict.candidates.length > 0, '放宽后仍有候选');
 });
 
 console.log(`\n${passed} 通过，${failed} 失败`);

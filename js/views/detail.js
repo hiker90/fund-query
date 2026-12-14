@@ -476,8 +476,7 @@ function manageCard(metrics) {
       </label>
       <div class="button-grid">
         <button class="btn ghost" type="button" data-action="manual-nav" data-fund="${esc(fund.id)}">手动录入净值</button>
-        ${lockedKind ? '' : `<button class="btn ghost" type="button" data-action="override" data-fund="${esc(fund.id)}">策略方案</button>
-        <button class="btn ghost" type="button" data-action="reset-tiers" data-fund="${esc(fund.id)}">重置补仓档位</button>`}
+        ${lockedKind ? '' : '<button class="btn ghost" type="button" data-action="reset-tiers" data-fund="' + esc(fund.id) + '">重置补仓档位</button>'}
         <button class="btn ghost danger-text" type="button" data-action="delete-fund" data-fund="${esc(fund.id)}">删除基金</button>
       </div>
     </section>`;

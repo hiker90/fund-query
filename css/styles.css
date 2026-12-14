@@ -955,7 +955,8 @@ a {
   border-bottom: none;
 }
 
-.pick-row input[type="checkbox"] {
+.pick-row input[type="checkbox"],
+.pick-row input[type="radio"] {
   width: 18px;
   height: 18px;
   accent-color: var(--accent);
@@ -1026,6 +1027,64 @@ a {
 
 .preset-card-editable .tier-row {
   grid-template-columns: 1fr 1fr;
+}
+
+/* 策略页方案详情：全参数可编辑表单 + 分档补仓（每档一行） */
+.scheme-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.scheme-form .field-grid {
+  margin: 0;
+}
+
+.scheme-sub {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 12px 0 4px;
+}
+
+.scheme-form .tier-row {
+  grid-template-columns: 1fr 1fr;
+}
+
+.scheme-form .tier-row .field.inline {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+}
+
+.scheme-form .tier-row .field.inline span {
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.scheme-form .tier-row .field.inline input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+}
+
+.scheme-form .tier-row .field.inline em {
+  font-size: 12px;
+  color: var(--muted);
+  font-style: normal;
+  flex-shrink: 0;
+}
+
+/* 说明文案统一：小字号灰色 */
+.hint {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 6px 0 0;
 }
 
 .preset-card-editable .tier-row .field.inline {

@@ -1,15 +1,12 @@
 import {
   DEFAULT_ASSET_TARGETS,
-  STRATEGY_KEYS,
-  STRATEGY_PRESETS,
-  cloneStrategyPreset,
   classifyAssetClass,
   num,
-  strategyKeyFromLegacy
+  sanitizeStrategyCustom
 } from './strategy.js';
 
 const STORAGE_KEY = 'fundpilot.v1';
-export const VERSION = 6;
+export const VERSION = 7;
 
 export function uid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -69,35 +66,11 @@ export function defaultState() {
   return {
     version: VERSION,
     settings: {
-      defaultStrategy: 'NORMAL', // 'NORMAL' | 'AGGRESSIVE'
-      assetTargets: { ...DEFAULT_ASSET_TARGETS },
-      strategies: {
-        NORMAL: cloneStrategyPreset('NORMAL'),
-        AGGRESSIVE: cloneStrategyPreset('AGGRESSIVE')
-      }
+      assetTargets: { ...DEFAULT_ASSET_TARGETS }
     },
     categories: [],
     funds: []
   };
-}
-
-/** 清洗单个用户自定义策略对象（缺字段回退工厂默认） */
-function sanitizeStrategy(key, raw) {
-  const preset = cloneStrategyPreset(key);
-  if (!raw || typeof raw !== 'object') return preset;
-  const merged = { ...preset };
-  for (const f of ['stopLossPct', 'takeProfitPct', 'takeProfitSellRatio', 'trailingStopPct',
-                   'reserveAmount', 'reserveTriggerPct', 'addPositionSellPct']) {
-    const v = Number(raw[f]);
-    if (Number.isFinite(v) && v >= 0) merged[f] = v;
-  }
-  if (Array.isArray(raw.addTiers) && raw.addTiers.length > 0) {
-    const tiers = raw.addTiers
-      .map((t) => ({ dropPct: Number(t && t.dropPct), amount: Number(t && t.amount) }))
-      .filter((t) => Number.isFinite(t.dropPct) && t.dropPct > 0 && Number.isFinite(t.amount) && t.amount >= 0);
-    if (tiers.length > 0) merged.addTiers = tiers;
-  }
-  return merged;
 }
 
 function sanitizeTrade(trade) {
@@ -121,7 +94,7 @@ function sanitizeTrade(trade) {
   };
 }
 
-function sanitizeFund(fund) {
+function sanitizeFund(fund, legacyOptimal = null) {
   if (!fund || typeof fund !== 'object') return null;
   let trades = (Array.isArray(fund.trades) ? fund.trades : [])
     .map(sanitizeTrade)
@@ -130,18 +103,20 @@ function sanitizeFund(fund) {
     .map((item) => ({ date: String(item && item.date), nav: num(item && item.nav) }))
     .filter((item) => item.date && item.nav > 0)
     .sort((a, b) => a.date.localeCompare(b.date));
-  // 策略覆盖清洗：字符串 ∈ NORMAL/AGGRESSIVE/NONE 保留，其余非法字符串 → null；
-  // 旧对象型覆盖（非空）→ 预置 key（stopLossPct ≤ 10 → 'AGGRESSIVE'，否则 'NORMAL'）；
-  // 空对象/null/缺失 → null（跟随全局）
-  let strategyOverride = null;
+  // 策略迁移（v7，幂等）：
+  // - 覆盖只保留 'NONE'（不启用）；'NORMAL'/'AGGRESSIVE'/'OPTIMAL'/非法字符串 → null（跟随全局默认）
+  // - 旧对象型覆盖（最早版本直接存参数对象）→ 转为 strategyCustom（单基金方案），原值清洗到工厂默认之上
+  // - 旧 'OPTIMAL' 覆盖 → strategyCustom = 旧 settings.strategies.OPTIMAL（寻优参数不丢失）
+  // - fund.strategyCustom 已存在时以它为权威（迁移幂等）
   const rawOverride = fund.strategyOverride;
-  if (typeof rawOverride === 'string') {
-    if (rawOverride === 'NONE' || STRATEGY_KEYS.includes(rawOverride)) {
-      strategyOverride = rawOverride;
-    }
-  } else if (rawOverride && typeof rawOverride === 'object' && Object.keys(rawOverride).length > 0) {
-    strategyOverride = strategyKeyFromLegacy(rawOverride);
-  }
+  const customFromLegacy =
+    rawOverride && typeof rawOverride === 'object' && Object.keys(rawOverride).length > 0
+      ? sanitizeStrategyCustom(rawOverride)
+      : rawOverride === 'OPTIMAL'
+        ? sanitizeStrategyCustom(legacyOptimal)
+        : null;
+  const strategyOverride = rawOverride === 'NONE' ? 'NONE' : null;
+  const strategyCustom = sanitizeStrategyCustom(fund.strategyCustom) || customFromLegacy;
 
   // 资产大类完全由 FTYPE 自动归类（v4 起取消手动指定）：
   // 1. ftype 含「债券」→ BOND；2. ftype 含「黄金」→ GOLD；
@@ -240,6 +215,7 @@ function sanitizeFund(fund) {
     assetClass,
     ftype,
     strategyOverride,
+    strategyCustom,
     trades,
     sip: fund.sip,
     tierState: Array.isArray(fund.tierState) ? fund.tierState.map(Boolean) : [],
@@ -272,28 +248,17 @@ export function normalizeState(raw) {
   const state = defaultState();
   if (!raw || typeof raw !== 'object') return state;
 
-  // 策略迁移（幂等，兼容 version 2/3）：
-  // - 旧对象型策略 → 预置 key（stopLossPct ≤ 10 → 'AGGRESSIVE'，否则 'NORMAL'；字段缺失/非法 → 'NORMAL'）
-  // - 新版字符串 ∈ NORMAL/AGGRESSIVE 保留，其余（含缺失/NONE/空）→ 'NORMAL'
-  if (raw.settings && typeof raw.settings === 'object') {
-    const rawDefault = raw.settings.defaultStrategy;
-    if (typeof rawDefault === 'string') {
-      state.settings.defaultStrategy = STRATEGY_KEYS.includes(rawDefault) ? rawDefault : 'NORMAL';
-    } else if (rawDefault && typeof rawDefault === 'object') {
-      state.settings.defaultStrategy = strategyKeyFromLegacy(rawDefault);
-    }
-  }
+  // 策略迁移（v7）：移除 defaultStrategy / strategies（普通/激进预置与 OPTIMAL 全局最优）。
+  // 旧 OPTIMAL 参数在基金覆盖转换时逐只保留为 strategyCustom，全局默认 = 工厂只读方案。
+  const rawStrategies = raw.settings && typeof raw.settings === 'object' ? raw.settings.strategies : null;
+  const legacyOptimal =
+    rawStrategies && rawStrategies.OPTIMAL && typeof rawStrategies.OPTIMAL === 'object'
+      ? rawStrategies.OPTIMAL
+      : null;
 
   state.settings.assetTargets = sanitizeAssetTargets(
     raw.settings && typeof raw.settings === 'object' ? raw.settings.assetTargets : null
   );
-
-  // v5 新增：用户可编辑的策略参数；缺失时种子工厂默认
-  const rawStrategies = raw.settings && typeof raw.settings === 'object' && raw.settings.strategies;
-  state.settings.strategies = {
-    NORMAL: sanitizeStrategy('NORMAL', rawStrategies && rawStrategies.NORMAL),
-    AGGRESSIVE: sanitizeStrategy('AGGRESSIVE', rawStrategies && rawStrategies.AGGRESSIVE)
-  };
 
   state.categories = (Array.isArray(raw.categories) ? raw.categories : [])
     .map((cat) => ({
@@ -302,7 +267,9 @@ export function normalizeState(raw) {
     }))
     .filter((cat) => cat.name);
 
-  state.funds = (Array.isArray(raw.funds) ? raw.funds : []).map(sanitizeFund).filter(Boolean);
+  state.funds = (Array.isArray(raw.funds) ? raw.funds : [])
+    .map((fund) => sanitizeFund(fund, legacyOptimal))
+    .filter(Boolean);
   return state;
 }
 

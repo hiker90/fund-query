@@ -16,7 +16,6 @@ import {
   STATUS_META,
   statusMeta,
   ASSET_CLASS_LABELS,
-  STRATEGY_LABELS,
   ASSET_KIND_LABELS,
   badge,
   valuationBadge,
@@ -50,14 +49,6 @@ function matchFilterState(metrics, filterState) {
   const f = metrics.fund;
   if (filterState.statuses.size && !filterState.statuses.has(statusGroupOf(metrics.status))) return false;
   if (filterState.assetClasses.size && !filterState.assetClasses.has(f.assetClass || 'EQUITY')) return false;
-  if (filterState.strategies.size) {
-    const effectiveStrategyKey = metrics.strategy
-      ? (f.strategyOverride && ['NORMAL', 'AGGRESSIVE', 'NONE'].includes(f.strategyOverride)
-          ? f.strategyOverride
-          : (f.assetClass === 'EQUITY' ? 'GLOBAL' : 'NONE'))
-      : 'NONE';
-    if (!filterState.strategies.has(effectiveStrategyKey)) return false;
-  }
   if (filterState.categories.size) {
     const cat = f.category || '';
     if (!filterState.categories.has(cat)) return false;
@@ -259,7 +250,6 @@ function summarizeFilter(filterState) {
   if (filterState.statuses.size) parts.push(`状态=${[...filterState.statuses].map((k) => STATUS_GROUPS.find((g) => g.key === k)?.label || k).join('/')}`);
   if (filterState.ftypes.size) parts.push(`类型=${[...filterState.ftypes].join('/')}`);
   if (filterState.assetClasses.size) parts.push(`三资产=${[...filterState.assetClasses].map((k) => ASSET_CLASS_LABELS[k] || k).join('/')}`);
-  if (filterState.strategies.size) parts.push(`策略=${[...filterState.strategies].map((k) => STRATEGY_LABELS[k] || k).join('/')}`);
   if (filterState.categories.size) parts.push(`分类=${[...filterState.categories].map((k) => k || '未分类').join('/')}`);
   return parts.join(' · ');
 }
@@ -316,7 +306,7 @@ export function holdingsPage(state, metricsMap, { refreshing = false, filterStat
   const totalCount = fullList.length;
   const filteredCount = filteredList.length;
   const hasFilter = filterState && (
-    filterState.statuses.size || filterState.assetClasses.size || filterState.strategies.size || filterState.categories.size || filterState.ftypes.size
+    filterState.statuses.size || filterState.assetClasses.size || filterState.categories.size || filterState.ftypes.size
   );
   const filterBadge = hasFilter ? `<em class="tb-badge on">${filteredCount}/${totalCount}</em>` : (totalCount ? `<em class="tb-badge">${totalCount}</em>` : '');
   const sortLabel = SORT_LABELS[sortBy] || '策略状态';
@@ -457,21 +447,15 @@ export function holdingsPage(state, metricsMap, { refreshing = false, filterStat
     <button class="fab" type="button" data-action="add-fund" aria-label="添加基金">＋</button>`;
 }
 
-/** 持仓页筛选 sheet body：多选 */
+/** 持仓页筛选 sheet body：多选（状态 / 类型 / 三资产 / 自定义分类） */
 export function holdingsFilterSheetBody(state, filterState) {
   const usedAssetClasses = new Set();
-  const usedStrategies = new Set();
   const usedCategories = new Set(['']);
   const usedFtypes = new Set();
 
   state.funds.forEach((fund) => {
     usedAssetClasses.add(fund.assetClass || 'EQUITY');
     usedCategories.add(fund.category || '');
-    if (fund.strategyOverride && ['NORMAL', 'AGGRESSIVE', 'NONE'].includes(fund.strategyOverride)) {
-      usedStrategies.add(fund.strategyOverride);
-    } else {
-      usedStrategies.add('GLOBAL');
-    }
     if (fund.ftype) usedFtypes.add(fund.ftype);
   });
 
@@ -501,13 +485,6 @@ export function holdingsFilterSheetBody(state, filterState) {
       <h4>三资产类型</h4>
       <div class="chip-row">
         ${[...usedAssetClasses].map((k) => chipOption('hf-ac', k, ASSET_CLASS_LABELS[k] || k, filterState.assetClasses.has(k))).join('')}
-      </div>
-    </div>` : ''}
-    ${usedStrategies.size > 1 ? `
-    <div class="sheet-filter-group">
-      <h4>策略</h4>
-      <div class="chip-row">
-        ${[...usedStrategies].map((k) => chipOption('hf-strat', k, STRATEGY_LABELS[k] || k, filterState.strategies.has(k))).join('')}
       </div>
     </div>` : ''}
     ${state.categories.length > 0 || (usedCategories.size > 1 && [...usedCategories].some((c) => c)) ? `

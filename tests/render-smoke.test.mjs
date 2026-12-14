@@ -95,8 +95,8 @@ function buildFund() {
 
 function buildState(fund) {
   return {
-    version: 6,
-    settings: { defaultStrategy: 'NORMAL', assetTargets: { equity: 60, bond: 30, gold: 10 } },
+    version: 7,
+    settings: { assetTargets: { equity: 60, bond: 30, gold: 10 } },
     categories: [{ name: '消费', targetPct: 60 }],
     funds: [fund]
   };
@@ -104,7 +104,7 @@ function buildState(fund) {
 
 const fund = buildFund();
 const state = buildState(fund);
-const metrics = computeFundMetrics(fund, 'NORMAL');
+const metrics = computeFundMetrics(fund);
 const metricsMap = new Map([[fund.id, metrics]]);
 
 const SAMPLE_MACRO = {
@@ -143,7 +143,7 @@ check('holdingsPage：hero / 基金卡 / 筛选工具栏关键结构', () => {
 
 check('fundCard：未设置目标的基金不渲染目标偏差行', () => {
   const fundNoTarget = { ...buildFund(), targetNav: 0, targetBase: null };
-  const m = computeFundMetrics(fundNoTarget, 'NORMAL');
+  const m = computeFundMetrics(fundNoTarget);
   const html = views.holdingsPage(
     { ...state, funds: [fundNoTarget] },
     new Map([[fundNoTarget.id, m]]),
@@ -182,7 +182,7 @@ check('holdingsSortSheetBody：含区间涨跌维度与未激活提示', () => {
 check('holdingsPage：本地净值不足时加权汇总不显示', () => {
   const sparse = { ...buildFund(), navHistory: [{ date: '2026-12-07', nav: 1.5 }] };
   const sparseState = buildState(sparse);
-  const m = computeFundMetrics(sparse, 'NORMAL');
+  const m = computeFundMetrics(sparse);
   const html = views.holdingsPage(sparseState, new Map([[sparse.id, m]]), {
     filterState: null,
     period: { key: 'M1', date: '' }
@@ -228,7 +228,7 @@ check('detailPage：详情页全部卡片结构', () => {
 
 check('detailPage：锁定类基金显示宏观方向卡而非规则锚点，无峰值卡', () => {
   const bondFund = { ...buildFund(), assetClass: 'BOND', ftype: '债券型-混合' };
-  const m = computeFundMetrics(bondFund, 'NORMAL');
+  const m = computeFundMetrics(bondFund);
   const html = views.detailPage(m);
   assert.match(html, /宏观方向/);
   assert.doesNotMatch(html, /规则锚点/);
@@ -243,63 +243,42 @@ check('tradesPage：汇总与交易列表', () => {
   assert.match(html, /买入 · 底仓/);
 });
 
-check('strategyPage：预置卡 + 回测卡 + 策略说明', () => {
+check('strategyPage：基金选择器 + 方案详情 + 方案回测 + 策略说明', () => {
   const html = views.strategyPage(state);
   assert.match(html, /交易策略/);
-  assert.match(html, /普通方案/);
-  assert.match(html, /激进方案/);
-  assert.match(html, /策略回测/); // navHistory ≥ 5 条
-  assert.match(html, /backtestFund/); // 基金下拉
-  assert.match(html, /backtestKey/); // 方案下拉
-  assert.match(html, /bt-selects/); // 双列选择布局
+  assert.match(html, /select name="strategyFund"/); // 页面级基金选择器
+  assert.match(html, /方案详情/);
+  assert.match(html, /启用分档策略/);
+  assert.match(html, /data-action="toggle-strategy"/);
+  assert.match(html, /全局默认方案/); // 未保存单基金方案时展示来源标识
+  assert.match(html, /方案回测/); // navHistory ≥ 5 条
+  assert.match(html, /data-action="pick-backtest-range"/);
   assert.match(html, /近3月/); // 时间段 chips
   assert.match(html, /自选/);
   assert.match(html, /data-bt-panel="dates" hidden/); // 非自选时段不显示日期面板
-  assert.match(html, /一键应用最优方案/); // 批量按回测结果应用
-  assert.match(html, /data-action="auto-apply-best"/);
+  assert.match(html, /data-action="run-backtest"/);
   assert.match(html, /策略说明/);
-  assert.match(html, /当前默认/);
-  // 预置卡批量应用入口（图标按钮）
-  assert.match(html, /data-action="apply-preset-batch"/);
-  assert.match(html, /aria-label="应用到持仓基金"/);
-  assert.match(html, /aria-label="恢复默认参数"/);
+  assert.doesNotMatch(html, /普通方案|激进方案|一键应用最优方案/);
 });
 
-check('batchApplySheetBody：仅预勾选当前使用该方案的基金 + 全选联动', () => {
-  // 覆盖为 null（跟随全局）→ 不预勾选，「全选」也不勾选
-  const body = views.batchApplySheetBody('AGGRESSIVE', [fund], 'NORMAL');
-  assert.match(body, /batch-apply-strategy/);
-  assert.match(body, /data-key="AGGRESSIVE"/);
-  assert.match(body, /name="fundIds" value="fund-1"(?! checked)/); // 无 checked
-  assert.match(body, /data-action="batch-apply-all"(?! checked)/); // 全选未勾选
-  assert.match(body, /当前：跟随全局（普通）/);
-  // 已固定使用该方案 → 预勾选，且「全选」联动勾选
-  const bodyOn = views.batchApplySheetBody('AGGRESSIVE', [{ ...fund, strategyOverride: 'AGGRESSIVE' }], 'NORMAL');
-  assert.match(bodyOn, /name="fundIds" value="fund-1" checked/);
-  assert.match(bodyOn, /data-action="batch-apply-all" checked/);
-  const bodyOverride = views.batchApplySheetBody('NORMAL', [{ ...fund, strategyOverride: 'NONE' }], 'NORMAL');
-  assert.match(bodyOverride, /当前：不启用/);
-});
-
-check('autoApply 系列：介绍 / 加载 / 回测结果复选列表', () => {
-  assert.match(views.autoApplyIntroBody(2), /data-action="auto-apply-run"/);
-  assert.match(views.autoApplyIntroBody(2), /2 只适用权益基金/);
-  assert.match(views.autoApplyLoadingBody(), /正在回测/);
-  const okN = { ok: true, totalReturnPct: 12.3, buyHoldReturnPct: 8.1 };
-  const okA = { ok: true, totalReturnPct: 15.6, buyHoldReturnPct: 8.1 };
-  const results = [
-    { fund, normal: okN, aggressive: okA, best: 'AGGRESSIVE' },
-    { fund: { ...buildFund(), id: 'fund-2', code: '005827', name: '白银基金' }, normal: { ok: false, reason: 'x' }, aggressive: { ok: false, reason: 'x' }, best: null }
-  ];
-  const body = views.autoApplyResultSheetBody(results, 'NORMAL');
-  assert.match(body, /data-form="auto-apply-results"/);
-  assert.match(body, /name="applyIds" value="fund-1:AGGRESSIVE" checked/); // 默认全选推荐项
-  assert.match(body, /推荐·激进/);
-  assert.match(body, /回测收益 \+15\.60%/);
-  assert.match(body, /超额 /);
-  assert.match(body, /pick-row is-skip/); // 样本不足 → 跳过行无勾选
-  assert.match(body, /净值样本不足/);
-  assert.match(body, /应用推荐策略/);
+check('strategyPage：方案详情展示单基金方案与可编辑档位', () => {
+  const customFund = {
+    ...fund,
+    strategyCustom: { stopLossPct: 9, addTiers: [{ dropPct: 6, amount: 1500 }, { dropPct: 10, amount: 2000 }, { dropPct: 15, amount: 2800 }] }
+  };
+  const html = views.strategyPage(buildState(customFund));
+  assert.match(html, /单基金方案/); // 标题来源徽标
+  assert.match(html, /data-form="fund-strategy"/); // 全参数编辑表单
+  assert.match(html, /name="stopLossPct"/);
+  assert.match(html, /name="takeProfitSellRatio"/);
+  assert.match(html, /name="reserveAmount"/);
+  assert.match(html, /name="tier0_drop"/);
+  assert.match(html, /name="tier2_amount" value="2800"/);
+  assert.match(html, /保存方案/);
+  assert.doesNotMatch(html, /恢复全局默认/); // v1.37 移除恢复按钮
+  // 停用策略态
+  const offHtml = views.strategyPage(buildState({ ...fund, strategyOverride: 'NONE' }));
+  assert.match(offHtml, /已停用：仅记录成本与收益/);
 });
 
 check('strategyPage：回测结果汇总块（bt-summary / bt-triggers）', () => {
@@ -326,6 +305,46 @@ check('strategyPage：回测结果汇总块（bt-summary / bt-triggers）', () =
   assert.match(html, /bt-triggers/);
   assert.match(html, /样本 240 天/);
   views.setBacktestResult(null); // 复位，避免影响其他用例
+});
+
+check('strategyPage：参数寻优卡（时间段 + 默认提示）', () => {
+  const html = views.strategyPage(state);
+  assert.match(html, /参数寻优/);
+  assert.match(html, /data-action="pick-opt-range"/);
+  assert.match(html, /data-opt-panel="dates" hidden/); // 非自选时段不显示日期面板
+  assert.match(html, /data-action="run-optimize"/);
+  assert.match(html, /尚未为该基金保存专属方案/);
+});
+
+check('strategyPage：寻优结果列表（候选单选 + 保存为该基金方案）', () => {
+  views.setOptimizeResult({
+    ok: true,
+    relaxed: false,
+    drawdownLimit: 30,
+    totalCombos: 192,
+    candidates: [{
+      params: { stopLossPct: 10, takeProfitPct: 25, takeProfitSellRatio: 40, trailingStopPct: 8, addTiers: [{ dropPct: 5, amount: 1200 }, { dropPct: 10, amount: 2000 }, { dropPct: 15, amount: 2800 }] },
+      totalReturnPct: 15.2,
+      buyHoldReturnPct: 9.1,
+      maxDrawdownPct: 8.4,
+      annualizedReturnPct: 18.5,
+      sharpe: 1.2,
+      calmar: 2.2,
+      counts: { stopLoss: 0, takeProfit: 1, trailing: 0, addBuys: 2 },
+      tradeCount: 3,
+      sampleSize: 240,
+      startDate: '2026-01-02',
+      endDate: '2026-12-07'
+    }]
+  });
+  const html = views.strategyPage(state);
+  assert.match(html, /name="optPick" value="0" checked/); // 首候选默认选中
+  assert.match(html, /Calmar 2\.20/);
+  assert.match(html, /止损 10% · 止盈 25% · 卖出比例 40% · 移动止盈 8%/);
+  assert.match(html, /data-action="save-fund-strategy"/);
+  assert.match(html, /保存为该基金方案/);
+  assert.match(html, /共回测 192 组参数/);
+  views.setOptimizeResult(null); // 复位
 });
 
 check('allocationPage：三资产标签渲染推荐方案 + 再平衡', () => {
@@ -388,11 +407,10 @@ check('弹层模板：period / target / watch / sip sheet', () => {
   assert.match(peakBody, /min="2025-06-01"/); // 起点仅限本地最早净值日之后
 });
 
-check('弹层模板：添加基金 / 交易 / 手动净值 / 策略覆盖 / 批量导入（字符串型）', () => {
+check('弹层模板：添加基金 / 交易 / 手动净值 / 批量导入（字符串型）', () => {
   assert.match(views.addFundSheetBody(state.categories), /add-fund/);
   assert.match(views.tradeSheetBody(fund, metrics), /add-trade/);
   assert.match(views.manualNavSheetBody(fund), /manual-nav/);
-  assert.match(views.overrideSheetBody(fund, 'NORMAL'), /override/);
   assert.match(views.batchImportSheetBody(), /batch-import/);
 });
 
@@ -405,15 +423,16 @@ check('弹层模板：批量导入预览行渲染', () => {
   assert.match(html, /is-dup/);
 });
 
-check('holdingsFilterSheetBody / holdingsSortSheetBody 渲染', () => {
+check('holdingsFilterSheetBody / holdingsSortSheetBody 渲染（v7 无策略维度）', () => {
   const filterBody = views.holdingsFilterSheetBody(state, {
     statuses: new Set(),
     ftypes: new Set(),
     assetClasses: new Set(),
-    strategies: new Set(),
     categories: new Set()
   });
   assert.match(filterBody, /基金状态/);
+  assert.doesNotMatch(filterBody, /hf-strat/);
+  assert.doesNotMatch(filterBody, /<h4>策略<\/h4>/);
   const sortBody = views.holdingsSortSheetBody('status', 'asc');
   assert.match(sortBody, /排序维度/);
 });

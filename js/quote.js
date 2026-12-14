@@ -120,7 +120,7 @@ export async function fetchFundBasicInfo(code, { timeout = TIMEOUT_MS } = {}) {
  * 逐页拉取（每页 49 条，最多 HIS_MAX_PAGES 页），返回 [{date, nav}] 升序不保证、由
  * strategy.js::mergeNavHistory 负责去重排序。单页失败静默返回已收集部分（空数组可接受）。
  */
-export async function fetchNavHistory(code, { days = 365, timeout = TIMEOUT_MS } = {}) {
+export async function fetchNavHistory(code, { days = 730, timeout = TIMEOUT_MS } = {}) {
   if (!isFundCode(code)) return [];
   const cutoff = new Date(Date.now() - Math.max(days, 30) * 86400000).toISOString().slice(0, 10);
   const collected = [];

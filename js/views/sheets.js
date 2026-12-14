@@ -1,5 +1,5 @@
 /**
- * 各类底部弹层 body 模板：添加基金、交易登记/编辑、手动净值、策略覆盖、批量导入。
+ * 各类底部弹层 body 模板：添加基金、交易登记/编辑、手动净值、批量导入。
  */
 import {
   esc,
@@ -9,7 +9,7 @@ import {
   todayISO
 } from '../ui.js';
 import { resolveTradeNav } from '../strategy.js';
-import { field, strategyCurrentLabel } from './shared.js';
+import { field } from './shared.js';
 
 export function addFundSheetBody(categories = []) {
   const today = todayISO();
@@ -162,70 +162,6 @@ export function manualNavSheetBody(fund) {
       </div>
       <p class="hint-line">接口不可用时使用。手动净值会累加到本地净值历史。</p>
       <button class="btn primary block" type="submit">保存净值</button>
-    </form>`;
-}
-
-export function overrideSheetBody(fund, defaultKey) {
-  const current = typeof fund.strategyOverride === 'string' ? fund.strategyOverride : '';
-  const globalLabel = defaultKey === 'AGGRESSIVE' ? '激进' : '普通';
-  // 当前生效方案：覆盖为 NORMAL/AGGRESSIVE 时取覆盖值，NONE 不启用，其余跟随全局
-  const effKey = fund.strategyOverride === 'NORMAL' || fund.strategyOverride === 'AGGRESSIVE'
-    ? fund.strategyOverride
-    : defaultKey === 'AGGRESSIVE' ? 'AGGRESSIVE' : 'NORMAL';
-  const effectiveLabel = fund.strategyOverride === 'NONE' ? '不启用' : effKey === 'AGGRESSIVE' ? '激进' : '普通';
-
-  return `
-    <form class="form" data-form="override" data-fund="${esc(fund.id)}">
-      <section class="card">
-        <h2 class="card-title">策略方案</h2>
-        <p class="card-sub">当前生效：${esc(effectiveLabel)}${current ? '' : '（跟随全局）'}</p>
-        <label class="field">
-          <span>选择方案</span>
-          <select name="strategyOverride">
-            <option value="" ${current === '' ? 'selected' : ''}>跟随全局（${esc(globalLabel)}）</option>
-            <option value="NORMAL" ${current === 'NORMAL' ? 'selected' : ''}>普通</option>
-            <option value="AGGRESSIVE" ${current === 'AGGRESSIVE' ? 'selected' : ''}>激进</option>
-            <option value="NONE" ${current === 'NONE' ? 'selected' : ''}>不启用（仅记录成本）</option>
-          </select>
-        </label>
-        <p class="hint-line">「不启用」后该基金不再计算止损 / 止盈 / 分档提醒，也不参与预警排序。</p>
-      </section>
-      <button class="btn primary block" type="submit">保存</button>
-    </form>`;
-}
-
-/**
- * 批量应用策略弹层：把普通/激进方案一键应用到勾选的权益基金
- * （覆盖单基金策略覆盖；债券/黄金/海外基金已由 app 层过滤不在列表中）。
- */
-export function batchApplySheetBody(key, funds, defaultKey) {
-  const label = key === 'AGGRESSIVE' ? '激进' : '普通';
-  // 列表展示全部策略适用基金，仅预勾选当前已固定使用该方案的基金
-  const list = funds || [];
-  const rows = list
-    .map((f) => `
-        <label class="pick-row">
-          <input type="checkbox" name="fundIds" value="${esc(f.id)}" ${f.strategyOverride === key ? 'checked' : ''}>
-          <span class="pick-name">
-            <b>${esc(f.name || f.code)}</b>
-            <small>${esc(f.code)} · 当前：${esc(strategyCurrentLabel(f, defaultKey))}</small>
-          </span>
-        </label>`)
-    .join('');
-  const allChecked = list.length > 0 && list.every((f) => f.strategyOverride === key);
-
-  return `
-    <form class="form" data-form="batch-apply-strategy" data-key="${esc(key)}">
-      <section class="card">
-        <p class="card-sub">已勾选当前使用「${esc(label)}方案」的基金；继续勾选其他基金后提交，所选基金的策略覆盖将统一改为「${esc(label)}方案」。</p>
-        <label class="pick-row pick-all">
-          <input type="checkbox" data-action="batch-apply-all" ${allChecked ? 'checked' : ''}>
-          <span class="pick-name"><b>全选</b></span>
-        </label>
-        ${rows}
-        <p class="hint-line">债券 / 黄金 / 海外（QDII）基金不适用分档策略，不在列表中；单只基金仍可在详情页单独修改。</p>
-      </section>
-      <button class="btn primary block" type="submit">应用到所选基金</button>
     </form>`;
 }
 
