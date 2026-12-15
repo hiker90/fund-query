@@ -271,9 +271,10 @@ check('strategyPage：方案详情展示单基金方案与可编辑档位', () =
   assert.match(html, /data-form="fund-strategy"/); // 全参数编辑表单
   assert.match(html, /name="stopLossPct"/);
   assert.match(html, /name="takeProfitSellRatio"/);
-  assert.match(html, /name="reserveAmount"/);
+  assert.match(html, /name="reserveAmount" value="2000"/); // 储备金额固定（disabled 输入）
   assert.match(html, /name="tier0_drop"/);
-  assert.match(html, /name="tier2_amount" value="2800"/);
+  assert.match(html, /name="tier2_amount" value="1200"/); // 补仓金额固定（档位跌幅可调）
+  assert.match(html, /固定金额，不可修改/);
   assert.match(html, /保存方案/);
   assert.doesNotMatch(html, /恢复全局默认/); // v1.37 移除恢复按钮
   // 停用策略态
@@ -319,19 +320,24 @@ check('strategyPage：参数寻优卡（时间段 + 默认提示）', () => {
 check('strategyPage：寻优结果列表（候选单选 + 保存为该基金方案）', () => {
   views.setOptimizeResult({
     ok: true,
-    relaxed: false,
     drawdownLimit: 30,
-    totalCombos: 192,
+    volatility: { annualPct: 24.6, scale: 1.23 },
+    walkForward: { segments: 3 },
+    totalCombos: 806,
     candidates: [{
-      params: { stopLossPct: 10, takeProfitPct: 25, takeProfitSellRatio: 40, trailingStopPct: 8, addTiers: [{ dropPct: 5, amount: 1200 }, { dropPct: 10, amount: 2000 }, { dropPct: 15, amount: 2800 }] },
+      params: { stopLossPct: 10, takeProfitPct: 25, takeProfitSellRatio: 40, trailingStopPct: 8, addTiers: [{ dropPct: 5, amount: 800 }, { dropPct: 10, amount: 1000 }, { dropPct: 15, amount: 1200 }] },
+      score: 1.85,
+      segScores: [1.9, 1.8, 1.85],
       totalReturnPct: 15.2,
       buyHoldReturnPct: 9.1,
+      excessReturnPct: 6.1,
       maxDrawdownPct: 8.4,
       annualizedReturnPct: 18.5,
       sharpe: 1.2,
       calmar: 2.2,
       counts: { stopLoss: 0, takeProfit: 1, trailing: 0, addBuys: 2 },
       tradeCount: 3,
+      turnover: 0.0125,
       sampleSize: 240,
       startDate: '2026-01-02',
       endDate: '2026-12-07'
@@ -339,12 +345,37 @@ check('strategyPage：寻优结果列表（候选单选 + 保存为该基金方�
   });
   const html = views.strategyPage(state);
   assert.match(html, /name="optPick" value="0" checked/); // 首候选默认选中
-  assert.match(html, /Calmar 2\.20/);
+  assert.match(html, /稳健分 1\.85/);
+  assert.match(html, /walk-forward 3 段稳健评分/);
+  assert.match(html, /波动率归一 ×1\.23/);
   assert.match(html, /止损 10% · 止盈 25% · 卖出比例 40% · 移动止盈 8%/);
+  assert.match(html, /补仓 5%→800 · 10%→1000 · 15%→1200/);
+  assert.match(html, /超额 \+6\.10%/);
+  assert.match(html, /不含交易费率与分红再投入/);
   assert.match(html, /data-action="save-fund-strategy"/);
   assert.match(html, /保存为该基金方案/);
-  assert.match(html, /共回测 192 组参数/);
+  assert.match(html, /共回测 806 组/);
   views.setOptimizeResult(null); // 复位
+});
+
+check('strategyPage：批量寻优卡（进度与结果摘要）', () => {
+  // 运行中
+  views.setBatchOptimizeState({ running: true, total: 3, current: 2, currentName: '000001 测试基金', applied: 0, failed: 0, skipped: [] });
+  let html = views.strategyPage(state);
+  assert.match(html, /批量寻优/);
+  assert.match(html, /data-action="batch-optimize" disabled/);
+  assert.match(html, /正在寻优：2 \/ 3（000001 测试基金）/);
+  // 完成
+  views.setBatchOptimizeState({
+    running: false, total: 3, current: 3, currentName: '',
+    applied: 2, failed: 0, skipped: [{ name: '000002 测试二', reason: '净值样本不足 20 天，暂无法寻优' }]
+  });
+  html = views.strategyPage(state);
+  assert.match(html, /一键寻优并应用全部基金/);
+  assert.match(html, /已应用 <b>2<\/b> 只/);
+  assert.match(html, /跳过 1 只/);
+  assert.match(html, /000002 测试二：净值样本不足 20 天，暂无法寻优/);
+  views.setBatchOptimizeState(null); // 复位
 });
 
 check('allocationPage：三资产标签渲染推荐方案 + 再平衡', () => {

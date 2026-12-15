@@ -7,17 +7,17 @@
  * 全局默认策略方案（工厂默认值，只读，不可在界面编辑）。
  * 单基金可通过参数寻优保存覆盖方案（fund.strategyCustom），结构与此一致。
  */
+/** 补仓金额维度固定常量：三档金额（合计 3000 元）与最终储备，仅档位跌幅可调/寻优 */
+export const FIXED_ADD_AMOUNTS = Object.freeze([800, 1000, 1200]);
+export const FIXED_RESERVE_AMOUNT = 2000;
+
 export const DEFAULT_STRATEGY = Object.freeze({
   stopLossPct: 12,
   takeProfitPct: 20,
   takeProfitSellRatio: 40,
   trailingStopPct: 8,
-  addTiers: [
-    { dropPct: 5, amount: 1200 },
-    { dropPct: 10, amount: 2000 },
-    { dropPct: 15, amount: 2800 }
-  ],
-  reserveAmount: 2400,
+  addTiers: FIXED_ADD_AMOUNTS.map((amount, i) => ({ dropPct: [5, 10, 15][i], amount })),
+  reserveAmount: FIXED_RESERVE_AMOUNT,
   reserveTriggerPct: 20,
   addPositionSellPct: 6
 });
@@ -40,14 +40,15 @@ export function cloneDefaultStrategy() {
 /**
  * 单基金自定义方案清洗（merge 到工厂默认之上，缺字段回退默认）。
  * - raw 缺失/非法/无有效字段 → null（跟随全局默认）
- * - addTiers 允许 0–5 档，非法档位丢弃；全部档位非法时保留默认档位
+ * - 金额维度固定：档位金额强制 FIXED_ADD_AMOUNTS（最多 3 档，超出截断）、reserveAmount 强制
+ *   FIXED_RESERVE_AMOUNT——只保留跌幅等可调维度；全部档位非法时保留默认档位
  */
 export function sanitizeStrategyCustom(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const merged = cloneDefaultStrategy();
   let touched = false;
   for (const f of ['stopLossPct', 'takeProfitPct', 'takeProfitSellRatio', 'trailingStopPct',
-                   'reserveAmount', 'reserveTriggerPct', 'addPositionSellPct']) {
+                   'reserveTriggerPct', 'addPositionSellPct']) {
     const v = Number(raw[f]);
     if (Number.isFinite(v) && v >= 0) {
       merged[f] = v;
@@ -55,11 +56,12 @@ export function sanitizeStrategyCustom(raw) {
     }
   }
   if (Array.isArray(raw.addTiers) && raw.addTiers.length > 0) {
-    const tiers = raw.addTiers
-      .map((t) => ({ dropPct: Number(t && t.dropPct), amount: Number(t && t.amount) }))
-      .filter((t) => Number.isFinite(t.dropPct) && Number.isFinite(t.amount) && t.dropPct > 0 && t.amount >= 0);
-    if (tiers.length > 0) {
-      merged.addTiers = tiers;
+    const drops = raw.addTiers
+      .map((t) => Number(t && t.dropPct))
+      .filter((d) => Number.isFinite(d) && d > 0)
+      .slice(0, FIXED_ADD_AMOUNTS.length);
+    if (drops.length > 0) {
+      merged.addTiers = drops.map((dropPct, i) => ({ dropPct, amount: FIXED_ADD_AMOUNTS[i] }));
       touched = true;
     }
   }
@@ -1189,7 +1191,7 @@ export function backtestStrategy(navHistory, strategy, initialAmount = 10000, ra
   };
 }
 
-/** 参数寻优网格：止损 / 止盈 / 止盈卖出比 / 移动止盈回撤（补仓档位沿用全局默认方案，不参与搜索） */
+/** 参数寻优粗搜网格：止损 / 止盈 / 止盈卖出比 / 移动止盈回撤 */
 export const OPTIMIZER_GRID = Object.freeze({
   stopLossPct: [8, 10, 12, 15],
   takeProfitPct: [15, 20, 25, 30],
@@ -1197,74 +1199,276 @@ export const OPTIMIZER_GRID = Object.freeze({
   trailingStopPct: [6, 8, 10]
 });
 
+/**
+ * 参数寻优补仓档位粗搜预设（仅跌幅，金额固定 FIXED_ADD_AMOUNTS，跌幅严格递增）：
+ * 浅跌幅 / 默认三档 / 深跌幅 / 极深三档
+ */
+export const OPTIMIZER_TIER_DROPS = Object.freeze([
+  Object.freeze([4, 8, 12]),
+  Object.freeze([5, 10, 15]),
+  Object.freeze([8, 14, 20]),
+  Object.freeze([12, 18, 25])
+]);
+
+/** 固定金额档位构造（纯函数）：drops → [{dropPct, amount}]，金额按 FIXED_ADD_AMOUNTS 对位取值 */
+export function buildFixedTiers(drops) {
+  return (Array.isArray(drops) ? drops : [])
+    .slice(0, FIXED_ADD_AMOUNTS.length)
+    .map((dropPct, i) => ({ dropPct, amount: FIXED_ADD_AMOUNTS[i] }));
+}
+
 export const OPTIMIZER_TOP_N = 5;
 
+/** walk-forward 分段数（净值样本不足 3×20 点时退化为单窗口评估） */
+export const OPTIMIZER_WF_SEGMENTS = 3;
+
+/** 粗搜进入细搜（邻域搜索）的候选数 */
+export const OPTIMIZER_STAGE1_KEEP = 6;
+
+/** 波动率归一基准：年化波动率 20%（典型权益基金水平）对应缩放系数 1 */
+export const OPTIMIZER_VOL_BASELINE = 20;
+
+/** 波动率缩放系数上下限（防极端序列把网格推到无意义区间） */
+export const OPTIMIZER_VOL_SCALE_LIMITS = Object.freeze({ min: 0.5, max: 2 });
+
 /**
- * 参数寻优（纯函数，目标函数 = backtestStrategy）：
- * 对全局默认方案的止损 / 止盈 / 止盈卖出比 / 移动止盈做网格枚举，
- * 每个组合用 backtestStrategy 回测同一净值序列，按 Calmar（年化 ÷ 最大回撤）降序取 top-N。
- * - 过滤：最大回撤 > maxDrawdownLimit（默认 30%）的组合剔除；全部被剔除时回退为不过滤的 top-N（relaxed 标记）
- * - 样本不足（截取后 < 20 天，全部组合 ok:false）→ { ok:false, reason }
- * - 候选 params 含补仓档位（全局默认原值），保存为单基金方案（fund.strategyCustom）时结构完整可直接落库
- * @returns {ok, relaxed?, drawdownLimit?, candidates, totalCombos}
+ * 年化波动率%（纯函数）：日简单收益率标准差 × √252 × 100。
+ * 有效收益样本 < 20 → null（寻优时不归一，缩放系数取 1）。
+ */
+export function computeAnnualVolPct(series) {
+  const list = Array.isArray(series) ? series : [];
+  const rets = [];
+  for (let i = 1; i < list.length; i++) {
+    const prev = num(list[i - 1] && list[i - 1].nav);
+    const curr = num(list[i] && list[i].nav);
+    if (prev > EPS && curr > EPS) rets.push(curr / prev - 1);
+  }
+  if (rets.length < 20) return null;
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const variance = rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (rets.length - 1);
+  return Math.sqrt(Math.max(variance, 0)) * Math.sqrt(252) * 100;
+}
+
+/**
+ * 评分权重（分段得分 = Calmar + 超额收益 − 换手惩罚 − 软回撤惩罚）：
+ * - excessReturn：每 1% 超额收益（相对买入持有）加 0.01 分
+ * - turnover：每 1 次/交易日 换手扣 20 分（实际量级 0.005~0.03 → 0.1~0.6 分）
+ * - drawdown：回撤每超限 1% 扣 0.03 分（软惩罚，不硬剔除）
+ */
+export const OPTIMIZER_WEIGHTS = Object.freeze({
+  excessReturn: 1,
+  turnover: 20,
+  drawdown: 3
+});
+
+/**
+ * 单段评分（纯函数）：把一段回测结果折算为可比标量分。
+ * - 超额收益：totalReturnPct − buyHoldReturnPct（剔除市场本身涨跌，只奖励策略带来的增量）
+ * - 换手惩罚：tradeCount / sampleSize（次/日），高换手在零费率回测下被系统性偏爱，需抑制
+ * - 软回撤惩罚：max(0, 最大回撤 − 阈值)，替代旧版硬过滤（避免 29.9% 与 30.1% 一刀切）
+ * 回测结果非法 → null。
+ */
+export function computeOptimizerScore(result, drawdownLimit = 30, weights = OPTIMIZER_WEIGHTS) {
+  if (!result || !result.ok) return null;
+  const excess = (result.totalReturnPct - result.buyHoldReturnPct) / 100;
+  const turnover = result.sampleSize > 0 ? result.tradeCount / result.sampleSize : 0;
+  const ddExcess = Math.max(0, (result.maxDrawdownPct || 0) - drawdownLimit) / 100;
+  const calmar = Number.isFinite(result.calmar) ? result.calmar : -Infinity;
+  return (
+    calmar +
+    weights.excessReturn * excess -
+    weights.turnover * turnover -
+    weights.drawdown * ddExcess
+  );
+}
+
+/**
+ * walk-forward 分段（纯函数）：把升序净值序列均分为连续 segments 段，
+ * 每段独立回测（各自首日建仓），用于稳健评分。样本不足 segments×20 点 → 单段（整段）。
+ */
+export function splitWalkForwardSeries(series, segments = OPTIMIZER_WF_SEGMENTS) {
+  const list = Array.isArray(series) ? series : [];
+  const total = list.length;
+  if (!Number.isInteger(segments) || segments < 2 || total < segments * 20) return [list];
+  const size = Math.floor(total / segments);
+  const out = [];
+  for (let i = 0; i < segments; i++) {
+    const start = i * size;
+    const end = i === segments - 1 ? total : start + size;
+    out.push(list.slice(start, end));
+  }
+  return out;
+}
+
+function median(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * 参数寻优（纯函数，目标函数 = backtestStrategy），三步：
+ * 1. walk-forward 分段：净值序列均分为 OPTIMIZER_WF_SEGMENTS 段（不足则单窗口），
+ *    每段独立回测得分（computeOptimizerScore），组合稳健分 = 分段得分中位数（抗过拟合：
+ *    只赢一段行情的参数无法胜出），并列时按最差段得分降序。
+ * 2. 两阶段搜索（阈值类参数按波动率归一缩放；补仓金额固定，仅搜索档位跌幅）：
+ *    - 波动率归一：scale = clamp(年化波动率 / OPTIMIZER_VOL_BASELINE, 0.5, 2)，
+ *      止损/止盈/移动止盈网格与补仓档位跌幅 ×scale（四舍五入到 0.5）；卖出比为份额比例不缩放；
+ *      年化波动率无法计算（收益样本 <20）→ scale = 1（不归一）
+ *    - 粗搜：归一后网格（192 组）× 补仓档位跌幅预设（OPTIMIZER_TIER_DROPS，金额固定）
+ *    - 细搜：粗搜 top-K（OPTIMIZER_STAGE1_KEEP）的标量网格邻域（±1 档）+ 档位跌幅 ±1
+ *      （保持严格递增），按参数 JSON 去重
+ * 3. 稳健分降序取 top-N，候选展示指标 = 全窗口回测（score/segScores 为分段稳健口径）。
+ * - 回撤约束为软惩罚（评分内扣分），不再硬剔除，relaxed 语义移除
+ * - 不含交易费率与分红再投入建模（明确范围外）
+ * @returns {ok, reason?, drawdownLimit, volatility:{annualPct, scale}, walkForward:{segments}, candidates, totalCombos}
  */
 export function optimizeStrategyParams(navHistory, range = null, options = {}) {
   const topN = Number.isInteger(options.topN) && options.topN > 0 ? options.topN : OPTIMIZER_TOP_N;
   const drawdownLimit = Number.isFinite(options.maxDrawdownLimit) ? options.maxDrawdownLimit : 30;
+  const weights = OPTIMIZER_WEIGHTS;
   const base = cloneDefaultStrategy();
-  const grid = OPTIMIZER_GRID;
 
-  const candidates = [];
-  for (const stopLossPct of grid.stopLossPct) {
-    for (const takeProfitPct of grid.takeProfitPct) {
-      for (const takeProfitSellRatio of grid.takeProfitSellRatio) {
-        for (const trailingStopPct of grid.trailingStopPct) {
-          const params = { ...base, stopLossPct, takeProfitPct, takeProfitSellRatio, trailingStopPct };
-          const result = backtestStrategy(navHistory, params, 10000, range);
-          if (!result.ok) continue;
-          candidates.push({
-            params: {
+  // 净值序列清洗 + range 截取（与 backtestStrategy 同口径）
+  let series = (Array.isArray(navHistory) ? navHistory : [])
+    .map((p) => ({ date: String((p && p.date) || ''), nav: Number(p && p.nav) }))
+    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(p.nav) && p.nav > 0);
+  const startDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.startDate || '')) ? String(range.startDate) : '';
+  const endDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.endDate || '')) ? String(range.endDate) : '';
+  if (startDate) series = series.filter((p) => p.date >= startDate);
+  if (endDate) series = series.filter((p) => p.date <= endDate);
+  if (series.length < 20) {
+    return {
+      ok: false,
+      reason: startDate || endDate ? '所选时间段内净值样本不足 20 天，暂无法寻优' : '净值样本不足 20 天，暂无法寻优'
+    };
+  }
+
+  const segments = splitWalkForwardSeries(series, OPTIMIZER_WF_SEGMENTS);
+
+  // 波动率归一：阈值类参数网格与档位跌幅按年化波动率相对基准缩放
+  const volPct = computeAnnualVolPct(series);
+  const volScale = volPct === null
+    ? 1
+    : Math.min(
+        OPTIMIZER_VOL_SCALE_LIMITS.max,
+        Math.max(OPTIMIZER_VOL_SCALE_LIMITS.min, volPct / OPTIMIZER_VOL_BASELINE)
+      );
+  const roundHalf = (v) => Math.round(v * volScale * 2) / 2;
+  const grid = {
+    stopLossPct: OPTIMIZER_GRID.stopLossPct.map(roundHalf),
+    takeProfitPct: OPTIMIZER_GRID.takeProfitPct.map(roundHalf),
+    takeProfitSellRatio: OPTIMIZER_GRID.takeProfitSellRatio, // 份额比例，不随波动率缩放
+    trailingStopPct: OPTIMIZER_GRID.trailingStopPct.map(roundHalf)
+  };
+  const tierPresets = OPTIMIZER_TIER_DROPS.map((drops) =>
+    buildFixedTiers(drops.map(roundHalf))
+  );
+
+  const pool = new Map(); // paramsKey → { params, robustScore, minScore, segScores }
+  let evaluated = 0;
+  const evaluate = (params) => {
+    const key = JSON.stringify(params);
+    if (pool.has(key)) return;
+    const segScores = [];
+    for (const seg of segments) {
+      const r = backtestStrategy(seg, params, 10000);
+      if (!r.ok) return;
+      const s = computeOptimizerScore(r, drawdownLimit, weights);
+      if (s === null || !Number.isFinite(s)) return;
+      segScores.push(s);
+    }
+    evaluated += 1;
+    pool.set(key, {
+      params,
+      robustScore: median(segScores),
+      minScore: Math.min(...segScores),
+      segScores
+    });
+  };
+  const byScore = (a, b) => (b.robustScore - a.robustScore) || (b.minScore - a.minScore);
+
+  // 阶段一：粗搜（归一后 4 参数网格 × 补仓档位预设）
+  for (const preset of tierPresets) {
+    for (const stopLossPct of grid.stopLossPct) {
+      for (const takeProfitPct of grid.takeProfitPct) {
+        for (const takeProfitSellRatio of grid.takeProfitSellRatio) {
+          for (const trailingStopPct of grid.trailingStopPct) {
+            evaluate({
+              ...base,
               stopLossPct,
               takeProfitPct,
               takeProfitSellRatio,
               trailingStopPct,
-              addTiers: (base.addTiers || []).map((t) => ({ ...t }))
-            },
-            totalReturnPct: result.totalReturnPct,
-            buyHoldReturnPct: result.buyHoldReturnPct,
-            maxDrawdownPct: result.maxDrawdownPct,
-            annualizedReturnPct: result.annualizedReturnPct,
-            sharpe: result.sharpe,
-            calmar: result.calmar,
-            counts: result.counts,
-            tradeCount: result.tradeCount,
-            sampleSize: result.sampleSize,
-            startDate: result.startDate,
-            endDate: result.endDate
-          });
+              addTiers: preset.map((t) => ({ ...t }))
+            });
+          }
         }
       }
     }
   }
 
-  if (candidates.length === 0) {
-    const ranged = range && (range.startDate || range.endDate);
-    return {
-      ok: false,
-      reason: ranged ? '所选时间段内净值样本不足 20 天，暂无法寻优' : '净值样本不足 20 天，暂无法寻优'
-    };
+  // 阶段二：细搜（粗搜 top-K 的标量网格邻域 + 档位跌幅 ±1，保持严格递增；金额固定不变）
+  const stage1Top = [...pool.values()].sort(byScore).slice(0, OPTIMIZER_STAGE1_KEEP);
+  for (const cand of stage1Top) {
+    for (const field of ['stopLossPct', 'takeProfitPct', 'takeProfitSellRatio', 'trailingStopPct']) {
+      const values = grid[field];
+      const idx = values.indexOf(cand.params[field]);
+      if (idx === -1) continue;
+      for (const j of [idx - 1, idx + 1]) {
+        if (j < 0 || j >= values.length) continue;
+        evaluate({ ...cand.params, [field]: values[j], addTiers: cand.params.addTiers.map((t) => ({ ...t })) });
+      }
+    }
+    const drops = cand.params.addTiers.map((t) => t.dropPct);
+    for (let i = 0; i < drops.length; i++) {
+      for (const delta of [-1, 1]) {
+        const nd = drops.slice();
+        nd[i] = nd[i] + delta;
+        if (nd[i] < 1) continue;
+        if (i > 0 && nd[i] <= nd[i - 1]) continue;
+        if (i < nd.length - 1 && nd[i] >= nd[i + 1]) continue;
+        evaluate({ ...cand.params, addTiers: buildFixedTiers(nd) });
+      }
+    }
   }
-  const score = (c) => (Number.isFinite(c.calmar) ? c.calmar : -Infinity);
-  const sorted = candidates
-    .slice()
-    .sort((a, b) => (score(b) - score(a)) || (b.totalReturnPct - a.totalReturnPct));
-  const within = sorted.filter((c) => c.maxDrawdownPct <= drawdownLimit);
+
+  const ranked = [...pool.values()].sort(byScore);
+  if (ranked.length === 0) {
+    return { ok: false, reason: '净值样本不足 20 天，暂无法寻优' };
+  }
+  const candidates = ranked
+    .slice(0, topN)
+    .map((c) => {
+      const full = backtestStrategy(series, c.params, 10000);
+      if (!full.ok) return null;
+      return {
+        params: c.params,
+        score: c.robustScore,
+        segScores: c.segScores,
+        totalReturnPct: full.totalReturnPct,
+        buyHoldReturnPct: full.buyHoldReturnPct,
+        excessReturnPct: full.totalReturnPct - full.buyHoldReturnPct,
+        maxDrawdownPct: full.maxDrawdownPct,
+        annualizedReturnPct: full.annualizedReturnPct,
+        sharpe: full.sharpe,
+        calmar: full.calmar,
+        counts: full.counts,
+        tradeCount: full.tradeCount,
+        turnover: full.sampleSize > 0 ? full.tradeCount / full.sampleSize : 0,
+        sampleSize: full.sampleSize,
+        startDate: full.startDate,
+        endDate: full.endDate
+      };
+    })
+    .filter(Boolean);
   return {
     ok: true,
-    relaxed: within.length === 0,
     drawdownLimit,
-    candidates: (within.length ? within : sorted).slice(0, topN),
-    totalCombos: grid.stopLossPct.length * grid.takeProfitPct.length * grid.takeProfitSellRatio.length * grid.trailingStopPct.length
+    volatility: { annualPct: volPct === null ? null : volPct, scale: volScale },
+    walkForward: { segments: segments.length },
+    candidates,
+    totalCombos: evaluated
   };
 }
 

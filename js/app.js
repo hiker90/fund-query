@@ -14,6 +14,8 @@ import {
   optimizeStrategyParams,
   parseBatchText,
   resolveFundStrategy,
+  FIXED_ADD_AMOUNTS,
+  FIXED_RESERVE_AMOUNT,
   resolvePeakStartDate,
   resolveTradeNav,
   resolveWatchBaseNav,
@@ -1209,26 +1211,27 @@ function handleFundScheme(form) {
     return Number.isFinite(n) ? n : fallback;
   };
   const tiers = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < FIXED_ADD_AMOUNTS.length; i++) {
     const dropRaw = form.elements[`tier${i}_drop`]?.value;
     const amountRaw = form.elements[`tier${i}_amount`]?.value;
     if (dropRaw === undefined && amountRaw === undefined) break;
     const drop = parseFloat(dropRaw);
-    const amount = parseFloat(amountRaw);
-    if (!Number.isFinite(drop) || drop <= 0 || !Number.isFinite(amount) || amount < 0) {
-      toast(`第 ${i + 1} 档参数无效：跌幅需大于 0，金额不能为负`, 'error');
+    if (!Number.isFinite(drop) || drop <= 0) {
+      toast(`第 ${i + 1} 档跌幅无效：需大于 0`, 'error');
       return;
     }
-    tiers.push({ dropPct: drop, amount });
+    // 金额维度固定（表单只读），按档位对位取 FIXED_ADD_AMOUNTS
+    tiers.push({ dropPct: drop, amount: FIXED_ADD_AMOUNTS[i] });
   }
-  // 全参数写入单基金方案：缺省字段沿用当前生效方案（首次保存即基于全局默认）
+  // 全参数写入单基金方案：缺省字段沿用当前生效方案（首次保存即基于全局默认）；
+  // 金额维度固定——储备强制 FIXED_RESERVE_AMOUNT
   const current = resolveFundStrategy(fund) || resolveFundStrategy({});
   const scheme = {
     stopLossPct: numField('stopLossPct', current.stopLossPct),
     takeProfitPct: numField('takeProfitPct', current.takeProfitPct),
     takeProfitSellRatio: numField('takeProfitSellRatio', current.takeProfitSellRatio),
     trailingStopPct: numField('trailingStopPct', current.trailingStopPct),
-    reserveAmount: numField('reserveAmount', current.reserveAmount),
+    reserveAmount: FIXED_RESERVE_AMOUNT,
     reserveTriggerPct: numField('reserveTriggerPct', current.reserveTriggerPct),
     addPositionSellPct: numField('addPositionSellPct', current.addPositionSellPct),
     addTiers: tiers
@@ -1262,6 +1265,51 @@ function saveFundStrategy(fundId, candidate) {
   persist();
   render();
   toast('已保存为该基金的单基金方案', 'success');
+}
+
+/**
+ * 批量寻优：对全部启用策略的权益基金逐一运行 optimizeStrategyParams（各基金全量本地净值），
+ * 把第 1 名候选写入 fund.strategyCustom（覆盖已有方案）。债券/黄金/海外与 override 'NONE' 跳过。
+ * 逐只在 macro task 间让出主线程，进度写入 views 模块态并重渲染；结束时统一 persist。
+ */
+async function runBatchOptimize(fundIds) {
+  const total = fundIds.length;
+  views.setBatchOptimizeState({ running: true, total, current: 0, currentName: '', applied: 0, failed: 0, skipped: [] });
+  render();
+  const skipped = [];
+  let applied = 0;
+  let failed = 0;
+  for (let i = 0; i < total; i++) {
+    const fund = getFund(fundIds[i]);
+    if (!fund) continue;
+    const label = `${fund.code} ${fund.name}`;
+    views.setBatchOptimizeState({ ...views.getBatchOptimizeState(), current: i + 1, currentName: label });
+    render();
+    await new Promise((resolve) => setTimeout(resolve, 16)); // 让出主线程渲染进度
+    try {
+      const result = optimizeStrategyParams(fund.navHistory);
+      if (!result.ok || !result.candidates.length) {
+        skipped.push({ name: label, reason: result.reason || '样本不足，无法寻优' });
+      } else {
+        const target = getFund(fund.id);
+        const candidate = result.candidates[0];
+        target.strategyCustom = {
+          ...resolveFundStrategy({}),
+          ...candidate.params,
+          addTiers: (candidate.params.addTiers || []).map((t) => ({ ...t }))
+        };
+        normalizeTierState(target);
+        applied += 1;
+      }
+    } catch (err) {
+      failed += 1;
+      skipped.push({ name: label, reason: '寻优异常' });
+    }
+  }
+  views.setBatchOptimizeState({ running: false, total, current: total, currentName: '', applied, failed, skipped });
+  persist();
+  render();
+  toast(applied > 0 ? `批量寻优完成：应用 ${applied} 只、跳过 ${skipped.length} 只` : '批量寻优完成：无可应用的基金', applied > 0 ? 'success' : 'warn');
 }
 
 function handleTrade(form) {
@@ -1790,6 +1838,18 @@ document.addEventListener('click', (event) => {
       }
       const panel = document.querySelector('[data-bt-panel="dates"]');
       if (panel) panel.hidden = rangeKey !== 'CUSTOM';
+      break;
+    }
+    case 'batch-optimize': {
+      const batchState = views.getBatchOptimizeState();
+      if (batchState && batchState.running) break;
+      const eligible = state.funds.filter((f) => fundAssetKind(f) === 'EQUITY' && f.strategyOverride !== 'NONE');
+      if (!eligible.length) {
+        toast('没有可寻优的权益基金（锁定类与停用策略的基金不参与）', 'warn');
+        break;
+      }
+      if (!confirm(`将对 ${eligible.length} 只权益基金逐一寻优，并把各自第 1 名候选保存为单基金方案（覆盖已有方案）。继续？`)) break;
+      runBatchOptimize(eligible.map((f) => f.id));
       break;
     }
     case 'run-optimize': {

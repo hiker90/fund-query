@@ -3,7 +3,7 @@
  * 全局仅一套只读默认方案；单基金可通过寻优保存覆盖方案（fund.strategyCustom）。
  */
 import { esc, fmtMoney, fmtPct, toneClass } from '../ui.js';
-import { fundAssetKind, resolveFundStrategy } from '../strategy.js';
+import { fundAssetKind, resolveFundStrategy, FIXED_ADD_AMOUNTS, FIXED_RESERVE_AMOUNT } from '../strategy.js';
 import { field, ASSET_KIND_LABELS } from './shared.js';
 
 /** 页面级基金选择（模块态，不持久化）：三卡共用同一只基金视角 */
@@ -72,6 +72,43 @@ export function getOptimizeRange() {
   return { key: optimizeRangeKey, startDate: optimizeStartDate, endDate: optimizeEndDate };
 }
 
+/** 批量寻优模块态（不持久化）：null = 从未运行；运行中 { running, total, current, currentName }；完成后 { running: false, total, applied, failed, skipped:[{name, reason}] } */
+let batchOptimizeState = null;
+
+export function setBatchOptimizeState(next) {
+  batchOptimizeState = next;
+}
+
+export function getBatchOptimizeState() {
+  return batchOptimizeState;
+}
+
+/** 批量寻优卡：对全部启用策略的权益基金逐一寻优并应用第 1 名候选 */
+function batchOptimizeCardHtml() {
+  const st = batchOptimizeState;
+  let statusHtml = '';
+  if (st) {
+    if (st.running) {
+      statusHtml = `<p class="hint">正在寻优：${st.current} / ${st.total}${st.currentName ? `（${esc(st.currentName)}）` : ''}…</p>`;
+    } else {
+      const skipItems = (st.skipped || [])
+        .map((s) => `<li>${esc(s.name)}：${esc(s.reason)}</li>`)
+        .join('');
+      statusHtml = `
+        <p class="hint">完成：已应用 <b>${st.applied}</b> 只${st.failed ? `，异常 ${st.failed} 只` : ''}${(st.skipped || []).length ? `，跳过 ${(st.skipped || []).length} 只` : ''}。</p>
+        ${skipItems ? `<ul class="notes-list small">${skipItems}</ul>` : ''}`;
+    }
+  }
+  const running = Boolean(st && st.running);
+  return `
+    <section class="card">
+      <h2 class="card-title">批量寻优</h2>
+      <p class="hint">对全部启用策略的权益基金逐一运行参数寻优（walk-forward 稳健评分，各基金全量本地净值），并把每只基金的第 1 名候选保存为单基金方案。已有单基金方案会被覆盖；债券/黄金/海外与已停用策略的基金自动跳过。</p>
+      ${statusHtml}
+      <button class="btn ${running ? '' : 'primary'} block" type="button" data-action="batch-optimize" ${running ? 'disabled' : ''}>${running ? '批量寻优中…' : '一键寻优并应用全部基金'}</button>
+    </section>`;
+}
+
 /** 顶部基金选择器：三卡共用视角；切换后清空回测/寻优结果 */
 function fundSelectorHtml(funds) {
   if (!funds.length) {
@@ -98,8 +135,9 @@ function fundSelectorHtml(funds) {
     </section>`;
 }
 
-/** 分档补仓编辑行：每档单独一行（跌 X% 补 Y 元） */
+/** 分档补仓编辑行：跌幅可调，金额固定（FIXED_ADD_AMOUNTS 对位） */
 function tierEditRow(index, tier) {
+  const amount = FIXED_ADD_AMOUNTS[index] ?? tier.amount;
   return `
     <div class="tier-row">
       <label class="field inline">
@@ -109,8 +147,8 @@ function tierEditRow(index, tier) {
       </label>
       <label class="field inline">
         <span>补</span>
-        <input type="number" step="100" min="0" name="tier${index}_amount" value="${tier.amount ?? ''}" inputmode="decimal" placeholder="1200">
-        <em>元</em>
+        <input type="text" name="tier${index}_amount" value="${amount}" disabled>
+        <em>元（固定）</em>
       </label>
     </div>`;
 }
@@ -147,7 +185,7 @@ function schemeCardHtml(fund) {
         <p class="scheme-sub">分档补仓</p>
         ${(strategy.addTiers || []).map((t, i) => tierEditRow(i, t)).join('')}
         <div class="field-grid">
-          ${field({ label: '最终储备（元）', name: 'reserveAmount', value: String(strategy.reserveAmount), inputmode: 'decimal', hint: '前几档用完后剩余的储备金额' })}
+          ${field({ label: '最终储备（元）', name: 'reserveAmount', value: String(FIXED_RESERVE_AMOUNT), hint: '固定金额，不可修改', disabled: true })}
           ${field({ label: '储备触发跌幅（%）', name: 'reserveTriggerPct', value: String(strategy.reserveTriggerPct), inputmode: 'decimal', hint: '需要启用储备时的跌幅阈值' })}
         </div>
         ${field({ label: '补仓了结收益率（%）', name: 'addPositionSellPct', value: String(strategy.addPositionSellPct), inputmode: 'decimal', hint: '补仓批次单独卖出的收益率阈值' })}
@@ -265,23 +303,30 @@ function optimizeResultHtml(result, fund) {
   const rows = result.candidates
     .map((c, i) => {
       const params = c.params;
+      const tiersText = (params.addTiers || []).length
+        ? `补仓 ${params.addTiers.map((t) => `${t.dropPct}%→${t.amount}`).join(' · ')}`
+        : '无补仓档位';
       return `
         <label class="pick-row">
           <input type="radio" name="optPick" value="${i}" ${i === 0 ? 'checked' : ''}>
           <span class="pick-name">
-            <span class="pick-name-head"><b>#${i + 1}</b><span class="badge badge-accent">Calmar ${fmtNum(c.calmar)}</span></span>
+            <span class="pick-name-head"><b>#${i + 1}</b><span class="badge badge-accent">稳健分 ${fmtNum(c.score)}</span></span>
             <small>止损 ${params.stopLossPct}% · 止盈 ${params.takeProfitPct}% · 卖出比例 ${params.takeProfitSellRatio}% · 移动止盈 ${params.trailingStopPct}%</small>
-            <small>收益 <span class="${toneClass(c.totalReturnPct)}">${fmtPct(c.totalReturnPct, { signed: true })}</span> · 年化 ${fmtPct(c.annualizedReturnPct, { signed: true })} · 回撤 ${fmtPct(c.maxDrawdownPct)} · 夏普 ${fmtNum(c.sharpe)} · 触发 ${c.tradeCount} 次</small>
+            <small>${esc(tiersText)}</small>
+            <small>收益 <span class="${toneClass(c.totalReturnPct)}">${fmtPct(c.totalReturnPct, { signed: true })}</span> · 超额 ${fmtPct(c.excessReturnPct, { signed: true })} · 年化 ${fmtPct(c.annualizedReturnPct, { signed: true })} · 回撤 ${fmtPct(c.maxDrawdownPct)} · 夏普 ${fmtNum(c.sharpe)} · 触发 ${c.tradeCount} 次</small>
           </span>
         </label>`;
     })
     .join('');
+  const volText = result.volatility && result.volatility.annualPct !== null
+    ? ` · 波动率归一 ×${result.volatility.scale}（年化波动率 ${Number(result.volatility.annualPct).toFixed(1)}%，阈值类参数按比例缩放）`
+    : ' · 样本不足未做波动率归一';
   return `
     <div class="opt-result">
-      ${result.relaxed ? '<p class="hint">全部组合回撤均超约束，已按 Calmar 放宽回撤过滤展示。</p>' : ''}
+      <p class="hint">walk-forward ${result.walkForward ? result.walkForward.segments : 1} 段稳健评分（分段得分中位数 = Calmar + 超额收益 − 换手惩罚 − 软回撤惩罚，超限阈值 ${result.drawdownLimit}%）${volText} · 共回测 ${result.totalCombos} 组</p>
       ${rows}
       <button class="btn primary block" type="button" data-action="save-fund-strategy">保存为该基金方案</button>
-      <p class="hint">样本 ${result.candidates[0].sampleSize} 天（${esc(result.candidates[0].startDate)} ~ ${esc(result.candidates[0].endDate)}）· 共回测 ${result.totalCombos} 组参数</p>
+      <p class="hint">样本 ${result.candidates[0].sampleSize} 天（${esc(result.candidates[0].startDate)} ~ ${esc(result.candidates[0].endDate)}）· 不含交易费率与分红再投入</p>
       ${savedHint}
     </div>`;
 }
@@ -328,6 +373,7 @@ export function strategyPage(state) {
     </header>
     <main class="page">
       ${fundSelectorHtml(funds)}
+      ${batchOptimizeCardHtml()}
       ${fund ? schemeCardHtml(fund) : ''}
       ${fund ? backtestCardHtml(fund) : ''}
       ${fund ? optimizeCardHtml(fund) : ''}
@@ -337,7 +383,8 @@ export function strategyPage(state) {
         <ul class="notes-list">
           <li><b>全局默认方案：</b>系统内置一套默认参数（只读），所有启用策略的权益基金默认按它执行。</li>
           <li><b>单基金方案：</b>在「参数寻优」或「方案详情」中保存的专属档位/参数仅当前基金生效；重新保存即覆盖。</li>
-          <li><b>参数寻优：</b>对全局默认方案的止损 / 止盈 / 止盈卖出比 / 移动止盈做网格回测（补仓档位沿用默认方案），按 Calmar（年化 ÷ 回撤）排序。</li>
+          <li><b>参数寻优：</b>walk-forward 分段稳健评分 + 两阶段搜索（含补仓档位跌幅，金额固定），阈值类参数按基金年化波动率归一；按稳健分（分段 Calmar 中位数 + 超额收益 − 换手 − 软回撤惩罚）排序。</li>
+          <li><b>批量寻优：</b>一键对全部启用策略的权益基金寻优并应用各自最优参数（覆盖已有单基金方案），锁定类与停用策略的基金跳过。</li>
           <li><b>策略不适用于三类基金：</b>债券 / 黄金 / 海外（QDII）权益基金不适用分档策略，系统按宏观指标给出方向参考（见宏观页）。</li>
           <li><b>不启用的含义：</b>关闭「启用分档策略」后该基金不再计算止损 / 止盈 / 分档提醒，仅记录成本与收益。</li>
           <li><b>先判断该不该补：</b>基金经理变更、策略漂移、规模接近清盘或指数规则重大调整时，不动用补仓资金。</li>

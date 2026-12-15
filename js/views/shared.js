@@ -128,6 +128,7 @@ export function field({
   placeholder = '',
   autocomplete = 'off',
   required = false,
+  disabled = false,
   min = '',
   max = ''
 }) {
@@ -136,6 +137,7 @@ export function field({
       <span>${esc(label)}</span>
       <input type="${type}" name="${esc(name)}" value="${esc(value)}" placeholder="${esc(placeholder)}"
         inputmode="${inputmode}" autocomplete="${autocomplete}" ${required ? 'required' : ''}
+        ${disabled ? 'disabled' : ''}
         ${min ? `min="${esc(min)}"` : ''} ${max ? `max="${esc(max)}"` : ''}>
       ${hint ? `<small>${esc(hint)}</small>` : ''}
     </label>`;
