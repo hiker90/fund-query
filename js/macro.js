@@ -147,6 +147,73 @@ export async function fetchMacroQuotes() {
   return map;
 }
 
+/**
+ * 对标标的代码 → 候选市场优先级（0=深、1=沪；118=上金所单独处理）。
+ * 沪深两市存在同码证券（如 000905 沪市=中证500 指数、深市=厦门港务股票），
+ * 按代码板块前缀确定优先市场：000xxx 中证/上证指数优先沪市，399xxx 深市指数，
+ * 5xxxxx 沪市 ETF/LOF，15/16xxxx 深市 ETF/LOF，其余沪深双查沪市优先。
+ */
+function proxyMarkets(code) {
+  if (/^39/.test(code)) return [0];
+  if (/^000|^88/.test(code)) return [1, 0];
+  if (/^5/.test(code)) return [1];
+  if (/^1[56]/.test(code)) return [0];
+  return [1, 0];
+}
+
+function proxySecids(code) {
+  if (/^\d{6}$/.test(code)) return proxyMarkets(code).map((m) => `${m}.${code}`);
+  return [`118.${code}`];
+}
+
+/**
+ * 批量拉取盘中对标标的行情（push2 ulist，价格 + 日涨跌幅）。
+ * 同一请求合并全部候选 secid（按市场优先级排列），用 f13（市场标识）消歧同码证券，
+ * 失败向上抛由调用方静默降级。
+ * @returns {Promise<Map<string, {name: string, price: number, changePct: number}>>}
+ */
+export async function fetchProxyQuotes(codes) {
+  const list = [...new Set((codes || []).map((c) => String(c || '').trim().toUpperCase()).filter(Boolean))];
+  const map = new Map();
+  if (list.length === 0) return map;
+  const payload = await fetchJsonFallback(QUOTE_HOSTS, '/api/qt/ulist.np/get', {
+    secids: list.flatMap(proxySecids).join(','),
+    fltt: '2',
+    fields: 'f2,f3,f12,f13,f14'
+  });
+  const diff = (payload && payload.data && payload.data.diff) || [];
+  const byKey = new Map(); // `${f13}.${code}` → row
+  const firstByCode = new Map(); // 同码兜底：保留首个返回行
+  for (const row of diff) {
+    if (!row || !row.f12) continue;
+    const code = String(row.f12).toUpperCase();
+    byKey.set(`${row.f13}.${code}`, row);
+    if (!firstByCode.has(code)) firstByCode.set(code, row);
+  }
+  for (const code of list) {
+    let row = null;
+    if (/^\d{6}$/.test(code)) {
+      for (const market of proxyMarkets(code)) {
+        const hit = byKey.get(`${market}.${code}`);
+        if (hit) {
+          row = hit;
+          break;
+        }
+      }
+    }
+    if (!row) row = firstByCode.get(code);
+    if (!row) continue;
+    const price = Number(row.f2);
+    const changePct = Number(row.f3);
+    map.set(code, {
+      name: String(row.f14 || '').trim() || code,
+      price: Number.isFinite(price) ? price : 0,
+      changePct: Number.isFinite(changePct) ? changePct : 0
+    });
+  }
+  return map;
+}
+
 /** 沪深300 当前 PE-TTM（近似口径）。
  * 指数行情 f115/f162 均非可靠 PE（多请求取值跳变），f114/10 数值接近真实 PE-TTM，
  * 采用 f114 ÷ 10 近似，合理性 guard：5 ≤ PE ≤ 200 才采纳，否则返回 0（界面降级显示）。 */
@@ -368,9 +435,9 @@ function todayLocal() {
  * 经济数据提取（纯函数）：从东财数据中心返回行中取各指标最新有效值。
  * 行按 REPORT_DATE 倒序；每个指标独立向下找第一条有效行。
  * 全部缺失返回 null。
- * @returns {{cpiYoy:number|null, ppiYoy:number|null, pmi:number|null, pmiNonMfg:number|null, time:string}|null}
+ * @returns {{cpiYoy:number|null, ppiYoy:number|null, pmi:number|null, pmiNonMfg:number|null, gdpYoy:number|null, time:string}|null}
  */
-export function extractLatestEconomy(cpiRows, ppiRows, pmiRows) {
+export function extractLatestEconomy(cpiRows, ppiRows, pmiRows, gdpRows) {
   const firstValid = (rows, keys) => {
     for (const row of rows || []) {
       if (!row || typeof row !== 'object') continue;
@@ -384,20 +451,23 @@ export function extractLatestEconomy(cpiRows, ppiRows, pmiRows) {
   const cpi = firstValid(cpiRows, ['NATIONAL_SAME']);
   const ppi = firstValid(ppiRows, ['BASE_SAME']);
   const pmi = firstValid(pmiRows, ['MAKE_INDEX', 'NMAKE_INDEX']);
-  if (!cpi && !ppi && !pmi) return null;
+  // GDP 同比（SUM_SAME），季度数据（TIME 如 '2026年第1季度'）
+  const gdp = firstValid(gdpRows, ['SUM_SAME']);
+  if (!cpi && !ppi && !pmi && !gdp) return null;
   return {
     cpiYoy: cpi ? cpi.values[0] : null,
     ppiYoy: ppi ? ppi.values[0] : null,
     pmi: pmi ? pmi.values[0] : null,
     pmiNonMfg: pmi ? pmi.values[1] : null,
+    gdpYoy: gdp ? gdp.values[0] : null,
     // '2026年10月份' → '2026年10月'
-    time: (pmi || ppi || cpi).time.replace(/份$/, '')
+    time: (pmi || ppi || cpi || gdp).time.replace(/份$/, '')
   };
 }
 
-// —— 经济数据（CPI/PPI/PMI，月度）——
-// 月度数据更新慢（每月 9 日前后公布），缓存「当日有效」，与行情 5 分钟缓存分开
-const ECONOMY_REPORTS = ['RPT_ECONOMY_CPI', 'RPT_ECONOMY_PPI', 'RPT_ECONOMY_PMI'];
+// —— 经济数据（GDP 季度 / CPI、PPI、PMI 月度）——
+// 月度数据更新慢（每月 9 日前后公布），GDP 为季度更新；缓存「当日有效」，与行情 5 分钟缓存分开
+const ECONOMY_REPORTS = ['RPT_ECONOMY_CPI', 'RPT_ECONOMY_PPI', 'RPT_ECONOMY_PMI', 'RPT_ECONOMY_GDP'];
 const ECONOMY_HOST = 'https://datacenter-web.eastmoney.com';
 let economyCache = null; // { data, day: 'YYYY-MM-DD' }
 
@@ -409,15 +479,15 @@ async function fetchEconomyReport(reportName) {
 }
 
 /**
- * 拉取 CPI/PPI/PMI 最新值（当日内存缓存）。
+ * 拉取 GDP/CPI/PPI/PMI 最新值（当日内存缓存）。
  * 失败返回 null 且不写缓存（下次调用可重试）。
  */
 export async function fetchEconomyData({ force = false } = {}) {
   const today = todayLocal();
   if (!force && economyCache && economyCache.day === today) return economyCache.data;
   try {
-    const [cpiRows, ppiRows, pmiRows] = await Promise.all(ECONOMY_REPORTS.map(fetchEconomyReport));
-    const data = extractLatestEconomy(cpiRows, ppiRows, pmiRows);
+    const [cpiRows, ppiRows, pmiRows, gdpRows] = await Promise.all(ECONOMY_REPORTS.map(fetchEconomyReport));
+    const data = extractLatestEconomy(cpiRows, ppiRows, pmiRows, gdpRows);
     if (data) economyCache = { data, day: today };
     return data;
   } catch {
@@ -503,7 +573,7 @@ export async function fetchMacroData({ force = false, history = true } = {}) {
     oilYoyPct: null,
     usRealRate: null,
     equityBond: null,
-    // 经济数据（CPI/PPI/PMI）：当日缓存，失败为 null
+    // 经济数据（GDP/CPI/PPI/PMI）：当日缓存，失败为 null
     economy: null,
     economyMissing: true,
     // 降级标志（界面据此显示降级提示）
@@ -534,7 +604,7 @@ export async function fetchMacroData({ force = false, history = true } = {}) {
     }
   }
 
-  // 经济数据（CPI/PPI/PMI）：月度数据，当日缓存；失败不阻断页面
+  // 经济数据（GDP 季度 / CPI、PPI、PMI 月度）：当日缓存；失败不阻断页面
   const economy = await fetchEconomyData({ force });
   data.economy = economy;
   data.economyMissing = !economy;

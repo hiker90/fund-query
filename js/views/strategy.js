@@ -326,7 +326,7 @@ function optimizeResultHtml(result, fund) {
       <p class="hint">walk-forward ${result.walkForward ? result.walkForward.segments : 1} 段稳健评分（分段得分中位数 = Calmar + 超额收益 − 换手惩罚 − 软回撤惩罚，超限阈值 ${result.drawdownLimit}%）${volText} · 共回测 ${result.totalCombos} 组</p>
       ${rows}
       <button class="btn primary block" type="button" data-action="save-fund-strategy">保存为该基金方案</button>
-      <p class="hint">样本 ${result.candidates[0].sampleSize} 天（${esc(result.candidates[0].startDate)} ~ ${esc(result.candidates[0].endDate)}）· 不含交易费率与分红再投入</p>
+      <p class="hint">样本 ${result.candidates[0].sampleSize} 天（${esc(result.candidates[0].startDate)} ~ ${esc(result.candidates[0].endDate)}）· 不含交易费率 · 分红按累计净值口径再投入</p>
       ${savedHint}
     </div>`;
 }

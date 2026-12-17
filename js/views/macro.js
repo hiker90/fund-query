@@ -239,13 +239,14 @@ export function macroPage(data, { refreshing = false } = {}) {
     note: '中债期限利差采用 10Y−2Y 口径，短端对资金面更敏感。'
   });
 
-  // 5. 通胀与景气（经济周期锚：CPI/PPI/PMI）
+  // 5. 通胀与景气（经济周期锚：GDP/CPI/PPI/PMI）
   const eco = data.economy;
   const scissors = eco && Number.isFinite(eco.cpiYoy) && Number.isFinite(eco.ppiYoy) ? eco.ppiYoy - eco.cpiYoy : NaN;
   const cardEconomy = card({
     grad: 'grad-teal',
     title: '通胀与景气 · 经济周期锚',
     rows: [
+      { label: 'GDP 同比', value: fmtPctVal(eco ? eco.gdpYoy : NaN) },
       { label: 'CPI 同比', value: fmtPctVal(eco ? eco.cpiYoy : NaN) },
       { label: 'PPI 同比', value: fmtPctVal(eco ? eco.ppiYoy : NaN) },
       { label: 'PPI−CPI 剪刀差', value: fmtPctVal(scissors), cls: Number.isFinite(scissors) ? (scissors >= 0 ? 'up' : 'down') : '' },
@@ -254,7 +255,7 @@ export function macroPage(data, { refreshing = false } = {}) {
     ],
     v: economyVerdict(eco),
     note: eco
-      ? `${eco.time}月度数据，每月 9 日前后更新；PMI 以 50 为荣枯线，剪刀差为正代表上游成本压力偏大。`
+      ? `${eco.time}数据；GDP 为季度更新，CPI/PPI/PMI 为月度；PMI 以 50 为荣枯线，剪刀差为正代表上游成本压力偏大。`
       : '经济数据暂不可用，请稍后刷新重试。'
   });
 
@@ -306,7 +307,7 @@ export function macroPage(data, { refreshing = false } = {}) {
   if (data.proxyUsed) degradedNotes.push('黄金/原油/沪深300 为天天基金估值代理，仅日涨跌可用');
   if (data.peMissing) degradedNotes.push('沪深300 PE 暂不可用，股债性价比降级');
   if (data.historyMissing) degradedNotes.push('历史序列暂不可用，分位/同比/实际利率降级');
-  if (data.economyMissing) degradedNotes.push('CPI/PPI/PMI 经济数据暂不可用');
+  if (data.economyMissing) degradedNotes.push('GDP/CPI/PPI/PMI 经济数据暂不可用');
   const degradedHtml = degradedNotes.length
     ? `<p class="macro-note t-warn">⚠ 降级模式：${esc(degradedNotes.join('；'))}。</p>`
     : '';

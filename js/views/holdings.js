@@ -122,16 +122,16 @@ function attentionCardHtml(metricsList) {
     </section>`;
 }
 
-/** 盘中估值行（fundgz 实时估值；gztime 非当日数据由 app 层过滤；无数据不渲染） */
-function estimateHtml(est) {
-  if (!est || !(num(est.gsz) > 0)) return '';
-  const pct = num(est.gszzl);
+/** 盘中对标参考行：交易时段显示对标标的（跟踪指数/ETF/上金所现货）实时涨跌；无数据不渲染 */
+function proxyHtml(proxy) {
+  if (!proxy) return '';
+  const pct = num(proxy.changePct);
+  const label = proxy.name || proxy.code;
   return `
     <div class="fund-est">
-      <span>盘中估值</span>
-      <b class="num">${est.gsz.toFixed(4)}</b>
-      <b class="num ${toneClass(pct)}">${fmtPct(pct)}</b>
-      ${est.gztime ? `<small>${esc(String(est.gztime).slice(11, 16))}</small>` : ''}
+      <span>盘中参考 · ${esc(label)}</span>
+      <b class="num ${toneClass(pct)}">${fmtPct(pct, { signed: true })}</b>
+      <small>估算</small>
     </div>`;
 }
 
@@ -148,7 +148,7 @@ function targetDeviationHtml(fund) {
     </div>`;
 }
 
-function fundCard(metrics, valuation = null, macro = null, periodRet = null, estimate = null) {
+function fundCard(metrics, valuation = null, macro = null, periodRet = null, proxy = null) {
   const { fund } = metrics;
   const hasPosition = metrics.avgCost > 0;
   const pnlPct = hasPosition ? metrics.holdingPnlPct : 0;
@@ -168,7 +168,7 @@ function fundCard(metrics, valuation = null, macro = null, periodRet = null, est
         <span class="muted">净值 ${fmtDate(fund.navDate)}</span>
         ${hasPosition ? sparklineSvg(fund.navHistory) : ''}
       </div>
-      ${estimateHtml(estimate)}
+      ${proxyHtml(proxy)}
       <div class="fund-metrics">
         <div>
           <span>摊薄成本</span>
@@ -254,7 +254,7 @@ function summarizeFilter(filterState) {
   return parts.join(' · ');
 }
 
-export function holdingsPage(state, metricsMap, { refreshing = false, filterState, sortBy = 'status', sortDir = 'asc', valuations = null, macro = null, period = null, estimates = null } = {}) {
+export function holdingsPage(state, metricsMap, { refreshing = false, filterState, sortBy = 'status', sortDir = 'asc', valuations = null, macro = null, period = null, proxies = null } = {}) {
   // 完整 metrics 列表（先按 status rank 排，后面再按 sortBy 排）
   const fullList = state.funds
     .map((fund) => metricsMap.get(fund.id))
@@ -433,7 +433,7 @@ export function holdingsPage(state, metricsMap, { refreshing = false, filterStat
                 valuations && valuations.get(m.fund.code),
                 macro,
                 periodReturns && periodReturns.get(m.fund.id),
-                estimates && estimates.get(m.fund.code)
+                proxies && proxies.get(m.fund.id)
               ))
               .join('')}</section>`
           : totalCount

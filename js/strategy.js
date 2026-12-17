@@ -23,6 +23,9 @@ export const DEFAULT_STRATEGY = Object.freeze({
 });
 
 const EPS = 1e-9;
+// 分红判定阈值：LJJZ 与单位净值均为 4 位小数，ΔLJJZ−Δnav 的舍入噪声上限 ~2e-4，
+// 真实分红每份通常 ≥ 0.5%，取 5e-4 阈值滤噪
+const DIVIDEND_MIN_DIV = 5e-4;
 
 export function num(value) {
   const n = typeof value === 'number' ? value : parseFloat(value);
@@ -701,6 +704,61 @@ export function fundAssetKind(fund) {
   return 'EQUITY';
 }
 
+// ===== 盘中对标标的（proxy）=====
+
+/**
+ * A 股连续竞价时段判定（北京时间，本地时钟）：周一~周五 09:30–11:30 / 13:00–15:00。
+ * 法定节假日无法离线判定，由收盘后行情不再更新自然兜底（收盘价涨跌显示到 15:00 后不刷新）。
+ */
+export function isTradingTime(date = new Date()) {
+  const day = date.getDay();
+  if (day === 0 || day === 6) return false;
+  const mins = date.getHours() * 60 + date.getMinutes();
+  return (mins >= 570 && mins < 690) || (mins >= 780 && mins < 900);
+}
+
+/** 对标标的代码合法性：6 位指数/ETF 代码，或以字母开头 4–8 位字母数字（如 AU9999） */
+export function isValidProxyCode(code) {
+  const value = String(code || '').trim();
+  return /^\d{6}$/.test(value) || /^[A-Za-z][A-Za-z0-9]{3,7}$/.test(value);
+}
+
+/**
+ * 基金是否支持盘中对标：QDII/海外与债券基金不显示（波动口径差异大/无意义），
+ * 其余（权益/黄金）支持。
+ */
+export function proxyEligible(fund) {
+  if (!fund || typeof fund !== 'object') return false;
+  const kind = fundAssetKind(fund);
+  return kind === 'EQUITY' || kind === 'GOLD';
+}
+
+/**
+ * 解析基金的对标标的：
+ * 1. 用户自定义 `fund.proxyIndex`（{ code, name }）优先（custom: true）；
+ * 2. 黄金基金默认对标上金所 AU9999（黄金9999）；
+ * 3. 权益基金默认对标 F10 跟踪指数（fund.indexCode，6 位数字时生效）；
+ * 4. 无自定义且无默认（主动/行业基金未设置）→ null（不显示盘中参考行）。
+ * @returns {null | {code: string, name: string, custom: boolean}}
+ */
+export function resolveProxy(fund) {
+  if (!fund || !proxyEligible(fund)) return null;
+  const raw = fund.proxyIndex && typeof fund.proxyIndex === 'object' ? fund.proxyIndex : null;
+  const customCode = raw ? String(raw.code || '').trim().toUpperCase() : '';
+  if (isValidProxyCode(customCode)) {
+    return { code: customCode, name: String(raw.name || '').trim(), custom: true };
+  }
+  if (fundAssetKind(fund) === 'GOLD') {
+    return { code: 'AU9999', name: '黄金9999', custom: false };
+  }
+  const indexCode = String(fund.indexCode || '').trim();
+  if (/^\d{6}$/.test(indexCode)) {
+    return { code: indexCode, name: String(fund.indexName || '').trim(), custom: false };
+  }
+  return null;
+}
+
+
 const MACRO_ADVICE_FLAT = '暂无宏观方向，维持现有配置';
 
 /**
@@ -1070,6 +1128,10 @@ function computeEquityPerformance(equityHistory, maxDrawdownPct) {
  *   移动止盈（armed 且回撤达标 → 清余仓离场）；止损（清仓离场）；
  *   止盈（每周期按 takeProfitSellRatio% 卖份额，净值回落至止盈线下方重置）；
  *   补仓（未执行档位 nav ≤ anchor×(1−dropPct) → 买入 tier.amount，成本换锚）
+ * - 分红再投（cumNav 口径）：相邻两点 cumNav 均有效时，div = ΔLJJZ − Δ单位净值，
+ *   div > DIVIDEND_MIN_DIV 视为分红事件，按当日净值再投入（份额增加、平均成本摊薄、invested 不变）；
+ *   任一点缺 cumNav（本地快照/旧数据）该段不建模
+ * - buyHoldReturnPct 优先累计净值口径（首末两点 cumNav 均有效），否则回退单位净值
  * - maxDrawdown 基于「市值+现金」账户总权益曲线
  * - range 可选时间段过滤：{ startDate, endDate }（YYYY-MM-DD，可只传其一），截取后样本 < 20 → ok:false
  * 有效样本（nav>0）< 20 → { ok:false, reason }；纯函数，脏数据过滤不抛错。
@@ -1078,8 +1140,13 @@ export function backtestStrategy(navHistory, strategy, initialAmount = 10000, ra
   // 传入方案对象清洗到工厂默认之上（部分字段/脏数据兜底），null → 全局默认
   strategy = sanitizeStrategyCustom(strategy) || cloneDefaultStrategy();
   let series = (Array.isArray(navHistory) ? navHistory : [])
-    .map((p) => ({ date: String((p && p.date) || ''), nav: Number(p && p.nav) }))
-    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(p.nav) && p.nav > 0);
+    .map((p) => ({
+      date: String((p && p.date) || ''),
+      nav: Number(p && p.nav),
+      cumNav: Number(p && p.cumNav)
+    }))
+    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(p.nav) && p.nav > 0)
+    .map((p) => (Number.isFinite(p.cumNav) && p.cumNav > 0 ? p : { date: p.date, nav: p.nav }));
   // 时间段过滤（升序序列，按字符串日期比较即可）：startDate/endDate 任一合法即生效
   const startDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.startDate || '')) ? String(range.startDate) : '';
   const endDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.endDate || '')) ? String(range.endDate) : '';
@@ -1100,8 +1167,9 @@ export function backtestStrategy(navHistory, strategy, initialAmount = 10000, ra
   let takeProfitSold = false;
   let closed = false; // 止损/移动止盈清仓后不再交易
   const tierState = (strategy.addTiers || []).map(() => false);
-  const counts = { stopLoss: 0, takeProfit: 0, trailing: 0, addBuys: 0 };
+  const counts = { stopLoss: 0, takeProfit: 0, trailing: 0, addBuys: 0, dividends: 0 };
   let addTotalAmount = 0;
+  let dividendTotal = 0;
   let maxDrawdownPct = 0;
   const equityHistory = [initialAmount]; // 权益曲线（bar0 = 初始资金），用于年化/夏普/Calmar
 
@@ -1110,6 +1178,21 @@ export function backtestStrategy(navHistory, strategy, initialAmount = 10000, ra
 
   for (let i = 1; i < series.length; i++) {
     const { nav } = series[i];
+
+    // 分红再投：div = Δ累计净值 − Δ单位净值（> DIVIDEND_MIN_DIV 视为分红），
+    // 分红金额按当日净值再投入（份额增加、平均成本摊薄、invested 不变，不计入 tradeCount）
+    const prevPoint = series[i - 1];
+    if (shares > EPS && Number.isFinite(prevPoint.cumNav) && Number.isFinite(series[i].cumNav)) {
+      const div = series[i].cumNav - prevPoint.cumNav - (nav - prevPoint.nav);
+      if (div > DIVIDEND_MIN_DIV) {
+        const reinvestAmount = shares * div;
+        const buyShares = reinvestAmount / nav;
+        avgCost = (avgCost * shares) / (shares + buyShares);
+        shares += buyShares;
+        counts.dividends += 1;
+        dividendTotal += reinvestAmount;
+      }
+    }
 
     if (!closed && shares > EPS) {
       // 移动止盈：峰值达到止盈线后，回撤达标清余仓
@@ -1169,6 +1252,12 @@ export function backtestStrategy(navHistory, strategy, initialAmount = 10000, ra
   const lastNav = series[series.length - 1].nav;
   const finalMarketValue = shares * lastNav;
   const perf = computeEquityPerformance(equityHistory, maxDrawdownPct);
+  // 买入持有：首末两点 cumNav 均有效 → 累计净值口径（分红不丢），否则单位净值口径
+  const firstCum = series[0].cumNav;
+  const lastCum = series[series.length - 1].cumNav;
+  const buyHoldReturnPct = Number.isFinite(firstCum) && Number.isFinite(lastCum)
+    ? (lastCum / firstCum - 1) * 100
+    : (lastNav / firstNav - 1) * 100;
   return {
     ok: true,
     sampleSize: series.length,
@@ -1180,14 +1269,15 @@ export function backtestStrategy(navHistory, strategy, initialAmount = 10000, ra
     finalCash: cash,
     finalAvgCost: shares > EPS ? avgCost : 0,
     totalReturnPct: ((finalMarketValue + cash - invested) / invested) * 100,
-    buyHoldReturnPct: (lastNav / firstNav - 1) * 100,
+    buyHoldReturnPct,
     maxDrawdownPct,
     annualizedReturnPct: perf.annualizedReturnPct,
     sharpe: perf.sharpe,
     calmar: perf.calmar,
     counts,
     tradeCount: counts.stopLoss + counts.takeProfit + counts.trailing + counts.addBuys,
-    addTotalAmount
+    addTotalAmount,
+    dividendTotal
   };
 }
 
@@ -1320,7 +1410,7 @@ function median(values) {
  *      （保持严格递增），按参数 JSON 去重
  * 3. 稳健分降序取 top-N，候选展示指标 = 全窗口回测（score/segScores 为分段稳健口径）。
  * - 回撤约束为软惩罚（评分内扣分），不再硬剔除，relaxed 语义移除
- * - 不含交易费率与分红再投入建模（明确范围外）
+ * - 不含交易费率建模（明确范围外）；分红按累计净值口径再投入（相邻点缺 cumNav 的段落不建模）
  * @returns {ok, reason?, drawdownLimit, volatility:{annualPct, scale}, walkForward:{segments}, candidates, totalCombos}
  */
 export function optimizeStrategyParams(navHistory, range = null, options = {}) {
@@ -1329,10 +1419,15 @@ export function optimizeStrategyParams(navHistory, range = null, options = {}) {
   const weights = OPTIMIZER_WEIGHTS;
   const base = cloneDefaultStrategy();
 
-  // 净值序列清洗 + range 截取（与 backtestStrategy 同口径）
+  // 净值序列清洗 + range 截取（与 backtestStrategy 同口径，cumNav 随点带入分段回测）
   let series = (Array.isArray(navHistory) ? navHistory : [])
-    .map((p) => ({ date: String((p && p.date) || ''), nav: Number(p && p.nav) }))
-    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(p.nav) && p.nav > 0);
+    .map((p) => ({
+      date: String((p && p.date) || ''),
+      nav: Number(p && p.nav),
+      cumNav: Number(p && p.cumNav)
+    }))
+    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(p.nav) && p.nav > 0)
+    .map((p) => (Number.isFinite(p.cumNav) && p.cumNav > 0 ? p : { date: p.date, nav: p.nav }));
   const startDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.startDate || '')) ? String(range.startDate) : '';
   const endDate = range && /^\d{4}-\d{2}-\d{2}$/.test(String(range.endDate || '')) ? String(range.endDate) : '';
   if (startDate) series = series.filter((p) => p.date >= startDate);
@@ -1586,23 +1681,27 @@ export function computePeriodWeightedReturn(entries) {
 /**
  * 历史净值回填合并（纯函数）：把接口回填的净值点并入本地 navHistory。
  * - 按 date 去重（同日 incoming 优先——接口净值视为权威），升序排序
+ * - cumNav（累计净值）逐点保留：同日 incoming 合法值优先，缺失沿用已有值（分红信息尽量不丢）
  * - keep 上限截断（默认 730 条，与刷新覆盖口径一致）
  * - 非法点（日期格式错误 / 净值 ≤ 0）直接丢弃
  */
 export function mergeNavHistory(existing, incoming, { keep = 730 } = {}) {
   const map = new Map();
-  for (const item of Array.isArray(existing) ? existing : []) {
+  const put = (item) => {
     const date = String((item && item.date) || '');
     const nav = num(item && item.nav);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(date) && nav > 0) map.set(date, nav);
-  }
-  for (const item of Array.isArray(incoming) ? incoming : []) {
-    const date = String((item && item.date) || '');
-    const nav = num(item && item.nav);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(date) && nav > 0) map.set(date, nav);
-  }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !(nav > 0)) return;
+    const prev = map.get(date);
+    // cumNav（累计净值）：优先取当前来源的合法值；缺失时沿用已有值（分红信息尽量不丢）
+    const rawCum = Number(item && item.cumNav);
+    const cum = Number.isFinite(rawCum) && rawCum > 0 ? rawCum : null;
+    const cumNav = cum !== null ? cum : (prev && prev.cumNav) || null;
+    map.set(date, { nav, cumNav });
+  };
+  for (const item of Array.isArray(existing) ? existing : []) put(item);
+  for (const item of Array.isArray(incoming) ? incoming : []) put(item);
   const merged = Array.from(map.entries())
-    .map(([date, nav]) => ({ date, nav }))
+    .map(([date, v]) => (v.cumNav !== null ? { date, nav: v.nav, cumNav: v.cumNav } : { date, nav: v.nav }))
     .sort((a, b) => a.date.localeCompare(b.date));
   return keep > 0 ? merged.slice(-keep) : merged;
 }

@@ -6,6 +6,9 @@ import {
   computePeakNav,
   computeSipTrades,
   fundAssetKind,
+  isTradingTime,
+  resolveProxy,
+  isValidProxyCode,
   computeValuationLevel,
   mergeNavHistory,
   navChartHit,
@@ -24,8 +27,8 @@ import {
   todayISO as strategyTodayISO,
   validateStrategy
 } from './strategy.js';
-import { fetchQuotes, fetchFundBasicInfo, fetchNavHistory, fetchIntradayEstimates, isFundCode } from './quote.js';
-import { fetchMacroData, fetchKlineClose } from './macro.js';
+import { fetchQuotes, fetchFundBasicInfo, fetchNavHistory, isFundCode } from './quote.js';
+import { fetchMacroData, fetchKlineClose, fetchProxyQuotes } from './macro.js';
 import * as views from './views.js';
 import {
   confirmDialog,
@@ -88,6 +91,17 @@ function applyFundClassification(fund, info) {
   if (!info || !info.ftype) return false;
   let changed = fund.ftype !== info.ftype;
   fund.ftype = info.ftype;
+  // 跟踪指数随 F10 一并落库：盘中对标标的的默认来源（resolveProxy 读取）
+  const indexCode = String(info.indexCode || '').trim();
+  const indexName = String(info.indexName || '').trim();
+  if (indexCode && fund.indexCode !== indexCode) {
+    fund.indexCode = indexCode;
+    changed = true;
+  }
+  if (indexName && fund.indexName !== indexName) {
+    fund.indexName = indexName;
+    changed = true;
+  }
   const derived = classifyAssetClass(info.ftype, info.indexCode);
   if (derived !== fund.assetClass) {
     fund.assetClass = derived;
@@ -258,51 +272,84 @@ async function backfillAllHistories(funds) {
   }
 }
 
-// ===== 盘中估值（fundgz JSONP）=====
-// 内存缓存 5 分钟（禁止写 localStorage）；仅保留当日估值（gztime 非当日视为过期）。
-const estimateCache = new Map(); // code → { est, fetchedAt }；est 为 null 表示近期无有效估值
-const ESTIMATE_TTL_MS = 5 * 60 * 1000;
-let estimatesLoading = false;
-let estimatesMap = new Map(); // 渲染快照：code → est
+// ===== 盘中对标行情（push2 实时涨跌，替代已下线的场外基金官方估值）=====
+// 仅交易时段（isTradingTime）拉取与展示；内存缓存 60 秒（盘中 1 分钟自动刷新），禁止写 localStorage。
+const proxyQuoteCache = new Map(); // 对标代码 → { quote, fetchedAt }；quote 为 null 表示近期无有效行情
+const PROXY_QUOTE_TTL_MS = 60 * 1000;
+let proxyLoading = false;
+let proxyQuotesMap = new Map(); // 渲染快照：fundId → { code, name, custom, price, changePct }
 
-function buildEstimateMap() {
+function buildProxyQuotesMap() {
   const map = new Map();
+  if (!isTradingTime()) return map; // 非交易时段不显示盘中参考行
   const now = Date.now();
   for (const fund of state.funds) {
-    const cached = estimateCache.get(fund.code);
-    if (cached && cached.est && now - cached.fetchedAt < ESTIMATE_TTL_MS) {
-      map.set(fund.code, cached.est);
+    const proxy = resolveProxy(fund);
+    if (!proxy) continue;
+    const cached = proxyQuoteCache.get(proxy.code);
+    if (cached && cached.quote && now - cached.fetchedAt < PROXY_QUOTE_TTL_MS) {
+      map.set(fund.id, { ...proxy, price: cached.quote.price, changePct: cached.quote.changePct });
     }
   }
   return map;
 }
 
-async function loadEstimates() {
-  if (estimatesLoading || state.funds.length === 0) return;
-  const now = Date.now();
-  const stale = state.funds.filter((fund) => {
-    const cached = estimateCache.get(fund.code);
-    return !cached || now - cached.fetchedAt >= ESTIMATE_TTL_MS;
-  });
-  if (stale.length > 0) {
-    estimatesLoading = true;
-    try {
-      const fetched = await fetchIntradayEstimates(stale.map((fund) => fund.code));
-      const today = todayISO();
-      for (const fund of state.funds) {
-        const est = fetched.get(fund.code);
-        estimateCache.set(fund.code, {
-          est: est && String(est.gztime).startsWith(today) ? est : null,
-          fetchedAt: now
-        });
-      }
-    } finally {
-      estimatesLoading = false;
-    }
-  }
-  estimatesMap = buildEstimateMap();
+let lastProxyMapKey = '';
+
+/** 对标行情快照签名：fundId + 涨跌幅拼接，内容无变化时不触发重渲染（防 render↔loadProxyQuotes 互调循环） */
+function proxyMapKey(map) {
+  let key = '';
+  for (const [id, quote] of map) key += `${id}:${quote.changePct};`;
+  return key;
+}
+
+function commitProxyQuotesMap() {
+  const map = buildProxyQuotesMap();
+  const key = proxyMapKey(map);
+  if (key === lastProxyMapKey) return;
+  lastProxyMapKey = key;
+  proxyQuotesMap = map;
   if (parseRoute().name === 'holdings') render();
 }
+
+async function loadProxyQuotes({ force = false } = {}) {
+  if (proxyLoading || state.funds.length === 0) return;
+  if (!isTradingTime()) {
+    if (proxyQuotesMap.size > 0) {
+      proxyQuotesMap = new Map();
+      lastProxyMapKey = '';
+      if (parseRoute().name === 'holdings') render();
+    }
+    return;
+  }
+  const now = Date.now();
+  const staleCodes = new Set();
+  for (const fund of state.funds) {
+    const proxy = resolveProxy(fund);
+    if (!proxy) continue;
+    const cached = proxyQuoteCache.get(proxy.code);
+    if (force || !cached || now - cached.fetchedAt >= PROXY_QUOTE_TTL_MS) staleCodes.add(proxy.code);
+  }
+  if (staleCodes.size > 0) {
+    proxyLoading = true;
+    try {
+      const fetched = await fetchProxyQuotes([...staleCodes]);
+      for (const code of staleCodes) {
+        proxyQuoteCache.set(code, { quote: fetched.get(code) || null, fetchedAt: now });
+      }
+    } catch {
+      // 拉取失败静默：本轮不显示参考行，下个刷新周期重试
+    } finally {
+      proxyLoading = false;
+    }
+  }
+  commitProxyQuotesMap();
+}
+
+// 盘中 1 分钟自动刷新对标行情（仅持仓页可见时拉取与重渲染；手动刷新走 refresh-all）
+setInterval(() => {
+  if (parseRoute().name === 'holdings' && isTradingTime()) loadProxyQuotes({ force: true }).catch(() => {});
+}, 60 * 1000);
 
 async function loadMacro({ force = false } = {}) {  if (macroLoading) return;
   macroLoading = true;
@@ -374,7 +421,9 @@ function render() {
       return;
     }
     currentFundId = fund.id;
-    app.innerHTML = views.detailPage(metricsFor(fund), macroData);
+    app.innerHTML = views.detailPage(metricsFor(fund), macroData, {
+      proxyQuote: proxyQuotesMap.get(fund.id) || null
+    });
     ensureMacroForAdvice();
   } else if (route.name === 'trades') {
     currentFundId = null;
@@ -406,11 +455,11 @@ function render() {
       valuations: buildValuationMap(),
       macro: macroData,
       period: holdingsPeriodKey ? { key: holdingsPeriodKey, date: holdingsPeriodDate } : null,
-      estimates: estimatesMap
+      proxies: proxyQuotesMap
     });
     maybeAutoFetchHoldings();
     loadValuations().catch(() => {});
-    loadEstimates().catch(() => {});
+    loadProxyQuotes().catch(() => {});
     ensureMacroForAdvice();
   }
 
@@ -762,6 +811,41 @@ function clearWatch(fundId) {
   persist();
   render();
   toast('已清除观察基准', 'success');
+}
+
+/** 盘中对标标的：打开设置 sheet / 保存（自定义覆盖默认）/ 恢复默认 */
+function openProxy(fundId) {
+  const fund = getFund(fundId);
+  if (!fund) return;
+  showSheet(views.proxySheet(fund));
+}
+
+function handleProxy(form) {
+  const fund = getFund(form.dataset.fund);
+  if (!fund) return;
+  const code = String(form.elements.proxyCode.value || '').trim().toUpperCase();
+  const name = String(form.elements.proxyName.value || '').trim();
+  if (!isValidProxyCode(code)) {
+    toast('请输入有效的对标代码：6 位指数/ETF 代码或 AU9999', 'error');
+    return;
+  }
+  fund.proxyIndex = { code, name };
+  persist();
+  hideSheet();
+  render();
+  loadProxyQuotes({ force: true }).catch(() => {});
+  toast(`对标标的已设为 ${name || code}`, 'success');
+}
+
+function clearProxy(fundId) {
+  const fund = getFund(fundId);
+  if (!fund || !fund.proxyIndex) return;
+  fund.proxyIndex = null;
+  persist();
+  render();
+  loadProxyQuotes({ force: true }).catch(() => {});
+  const proxy = resolveProxy(fund);
+  toast(proxy ? `已恢复默认对标 ${proxy.name || proxy.code}` : '已清除自定义对标标的', 'success');
 }
 
 // ===== 净值走势触摸查看 =====
@@ -1903,9 +1987,11 @@ document.addEventListener('click', (event) => {
       break;
     case 'refresh-all':
       refreshFunds();
+      loadProxyQuotes({ force: true }).catch(() => {});
       break;
     case 'refresh-fund':
       refreshFunds([target.dataset.fund]);
+      loadProxyQuotes({ force: true }).catch(() => {});
       break;
     case 'open-fund':
       location.hash = `#/fund/${target.dataset.id}`;
@@ -1985,6 +2071,12 @@ document.addEventListener('click', (event) => {
       break;
     case 'clear-peak':
       clearPeak(target.dataset.fund);
+      break;
+    case 'open-proxy':
+      openProxy(target.dataset.fund);
+      break;
+    case 'clear-proxy':
+      clearProxy(target.dataset.fund);
       break;
     case 'pick-sip-weekday': {
       sipWeekdayDraft = Number(target.dataset.day) || 1;
@@ -2077,6 +2169,9 @@ document.addEventListener('submit', (event) => {
       break;
     case 'save-period':
       handlePeriod(form);
+      break;
+    case 'save-proxy':
+      handleProxy(form);
       break;
     default:
       break;
@@ -2339,7 +2434,24 @@ applySip();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    // updateViaCache:'none'：sw.js 更新检查绕过 HTTP 缓存（GitHub Pages max-age=600 会卡发版）
+    navigator.serviceWorker
+      .register('./sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        // 新 SW 激活接管后自动刷新一次，确保新版本代码立即生效（旧页面仍运行旧模块）
+        let reloaded = false;
+        reg.addEventListener('updatefound', () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'activated' && !reloaded && navigator.serviceWorker.controller) {
+              reloaded = true;
+              location.reload();
+            }
+          });
+        });
+      })
+      .catch(() => {});
   });
 }
 

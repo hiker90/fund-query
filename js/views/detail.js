@@ -18,6 +18,7 @@ import {
   navChartPoints,
   NAV_CHART_GEO,
   resolvePeakStartDate,
+  resolveProxy,
   SIP_WEEKDAYS,
   simulateAdd
 } from '../strategy.js';
@@ -308,6 +309,62 @@ function targetsCard(metrics) {
     </section>`;
 }
 
+/** 详情页「盘中参考」卡：对标标的（跟踪指数/ETF/上金所现货）与其实时涨跌 */
+function proxyCard(metrics, proxyQuote) {
+  const { fund } = metrics;
+  const proxy = resolveProxy(fund);
+  if (!proxy) return ''; // 债券/海外基金无对标，不渲染
+  const sourceLabel = proxy.custom ? '（自定义）' : '（默认）';
+  const hasQuote = proxyQuote && Number.isFinite(proxyQuote.changePct);
+  const pct = hasQuote ? proxyQuote.changePct : null;
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">盘中参考</h2>
+          <p class="card-sub">对标标的实时涨跌 · 交易时段自动刷新</p>
+        </div>
+      </div>
+      <div class="sip-summary">
+        <div><span>对标标的</span><b>${esc(proxy.name || proxy.code)} <small>${sourceLabel}</small></b></div>
+        <div><span>标的代码</span><b class="num">${esc(proxy.code)}</b></div>
+        <div><span>盘中涨跌</span><b class="num ${hasQuote ? toneClass(pct) : ''}">${
+          hasQuote ? fmtPct(pct, { signed: true }) : '—'
+        }</b></div>
+      </div>
+      <div class="button-grid">
+        <button class="btn ghost" type="button" data-action="open-proxy" data-fund="${esc(fund.id)}">设置对标标的</button>
+        ${
+          proxy.custom
+            ? `<button class="btn ghost danger-text" type="button" data-action="clear-proxy" data-fund="${esc(fund.id)}">恢复默认对标</button>`
+            : ''
+        }
+      </div>
+    </section>`;
+}
+
+/** 对标标的设置 sheet：自定义代码覆盖默认（指数基金=跟踪指数，黄金基金=AU9999） */
+export function proxySheet(fund) {
+  const current = resolveProxy(fund);
+  const defaultDesc = !current || current.custom
+    ? '无默认（主动/行业基金可自定义任意指数或 ETF 代码）'
+    : `默认对标「${current.name || current.code}（${current.code}）」`;
+  const custom = fund.proxyIndex;
+  return {
+    title: '对标标的',
+    subtitle: `${fund.name || fund.code} · 盘中参考该标的涨跌`,
+    body: `
+      <form class="form" data-form="save-proxy" data-fund="${esc(fund.id)}">
+        <p class="hint">监管要求场外基金停止提供盘中估值，可用跟踪指数或同标的 ETF 的实时行情间接参考盘中表现。${esc(defaultDesc)}。输入 6 位指数/ETF 代码（如 000300 沪深300、512690 白酒ETF），名称可留空、由行情接口自动带出。仅交易时段显示。</p>
+        ${field({ label: '对标代码', name: 'proxyCode', value: custom ? String(custom.code || '') : '', placeholder: '如 000300', inputmode: 'text' })}
+        ${field({ label: '标的名称', name: 'proxyName', value: custom ? String(custom.name || '') : '', placeholder: '可留空', inputmode: 'text' })}
+        <button class="btn primary block" type="submit">保存对标标的</button>
+      </form>
+      ${custom ? `<button class="btn ghost block" type="button" data-action="clear-proxy" data-fund="${esc(fund.id)}">恢复默认对标</button>` : ''}`,
+    tall: false
+  };
+}
+
 /** 目标净值设置 sheet：选日期，以该日（或其之前最近有记录交易日）的净值为目标 */
 export function targetSheet(fund) {
   return {
@@ -570,7 +627,7 @@ function navChartCard(fund) {
     </section>`;
 }
 
-export function detailPage(metrics, macro = null) {
+export function detailPage(metrics, macro = null, { proxyQuote = null } = {}) {
   const { fund } = metrics;
   const hasPosition = metrics.avgCost > 0;
   const addCount = (fund.trades || []).filter((trade) => trade.type === 'BUY' && trade.source === 'ADD').length;
@@ -622,6 +679,7 @@ export function detailPage(metrics, macro = null) {
       </section>
 
       ${navChartCard(fund)}
+      ${proxyCard(metrics, proxyQuote)}
       ${targetsCard(metrics)}
       ${peakCard(metrics)}
       ${sipCard(metrics)}

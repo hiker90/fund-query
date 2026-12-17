@@ -97,7 +97,7 @@ import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy }
   assert('实际利率：收益率缺失返回 null', computeRealRate(NaN, 2.5) === null);
 }
 
-// extractLatestEconomy 经济数据提取（CPI/PPI/PMI）
+// extractLatestEconomy 经济数据提取（GDP/CPI/PPI/PMI）
 {
   const cpiRows = [
     { TIME: '2026年10月份', NATIONAL_SAME: 0.7, NATIONAL_SEQUENTIAL: 0 },
@@ -105,22 +105,30 @@ import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy }
   ];
   const ppiRows = [{ TIME: '2026年10月份', BASE_SAME: 5.7, BASE: 105.7 }];
   const pmiRows = [{ TIME: '2026年10月份', MAKE_INDEX: 49.3, NMAKE_INDEX: 49.7 }];
-  const eco = extractLatestEconomy(cpiRows, ppiRows, pmiRows);
-  assert('经济数据：取各指标最新有效值', eco && eco.cpiYoy === 0.7 && eco.ppiYoy === 5.7 && eco.pmi === 49.3 && eco.pmiNonMfg === 49.7);
+  const gdpRows = [
+    { TIME: '2026年第3季度', SUM_SAME: 4.9 },
+    { TIME: '2026年第2季度', SUM_SAME: 5.2 }
+  ];
+  const eco = extractLatestEconomy(cpiRows, ppiRows, pmiRows, gdpRows);
+  assert('经济数据：取各指标最新有效值（含 GDP 同比）', eco && eco.cpiYoy === 0.7 && eco.ppiYoy === 5.7 && eco.pmi === 49.3 && eco.pmiNonMfg === 49.7 && eco.gdpYoy === 4.9);
   assert('经济数据：time 去掉「份」字', eco.time === '2026年10月');
 
-  // 首行字段非法时向下兼容取次行
+  // 首行字段非法时向下兼容取次行（含 GDP 季度行）
   const cpiWithBad = [{ TIME: '2026年10月份', NATIONAL_SAME: '-' }, ...cpiRows];
-  const eco2 = extractLatestEconomy(cpiWithBad, [], []);
-  assert('经济数据：首行非法时取次行有效值', eco2 && eco2.cpiYoy === 0.7);
+  const eco2 = extractLatestEconomy(cpiWithBad, [], [], [{ TIME: '2026年第3季度', SUM_SAME: '-' }, ...gdpRows]);
+  assert('经济数据：首行非法时取次行有效值', eco2 && eco2.cpiYoy === 0.7 && eco2.gdpYoy === 4.9);
 
   // 部分指标缺失：其余仍正常返回
   const eco3 = extractLatestEconomy(cpiRows, [], []);
-  assert('经济数据：PPI/PMI 缺失时返回 null 字段', eco3 && eco3.cpiYoy === 0.7 && eco3.ppiYoy === null && eco3.pmi === null);
+  assert('经济数据：PPI/PMI 缺失时返回 null 字段', eco3 && eco3.cpiYoy === 0.7 && eco3.ppiYoy === null && eco3.pmi === null && eco3.gdpYoy === null);
+
+  // GDP 独立向下找最新有效季度行
+  const eco4 = extractLatestEconomy([], [], [], gdpRows);
+  assert('经济数据：仅 GDP 有效时正常返回', eco4 && eco4.gdpYoy === 4.9 && eco4.cpiYoy === null && eco4.time === '2026年第3季度');
 
   // 全部缺失 → null
-  assert('经济数据：全空输入返回 null', extractLatestEconomy([], [], []) === null);
-  assert('经济数据：null 输入返回 null', extractLatestEconomy(null, null, null) === null);
+  assert('经济数据：全空输入返回 null', extractLatestEconomy([], [], [], []) === null);
+  assert('经济数据：null 输入返回 null', extractLatestEconomy(null, null, null, null) === null);
 }
 
 console.log(`\n${passed} 通过，${failed} 失败`);

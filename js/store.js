@@ -1,6 +1,7 @@
 import {
   DEFAULT_ASSET_TARGETS,
   classifyAssetClass,
+  isValidProxyCode,
   num,
   sanitizeStrategyCustom
 } from './strategy.js';
@@ -100,7 +101,12 @@ function sanitizeFund(fund, legacyOptimal = null) {
     .map(sanitizeTrade)
     .filter(Boolean);
   const navHistory = (Array.isArray(fund.navHistory) ? fund.navHistory : [])
-    .map((item) => ({ date: String(item && item.date), nav: num(item && item.nav) }))
+    .map((item) => {
+      // cumNav（累计净值）可选保留，供回测分红再投口径；缺失/非法不携带
+      const cumNav = num(item && item.cumNav);
+      const base = { date: String(item && item.date), nav: num(item && item.nav) };
+      return Number.isFinite(cumNav) && cumNav > 0 ? { ...base, cumNav } : base;
+    })
     .filter((item) => item.date && item.nav > 0)
     .sort((a, b) => a.date.localeCompare(b.date));
   // 策略迁移（v7，幂等）：
@@ -232,8 +238,21 @@ function sanitizeFund(fund, legacyOptimal = null) {
     // 目标净值来源日期（null = 未设置）：存解析后的目标日期与净值，不依赖 navHistory 存活
     targetBase: sanitizeWatchBase(fund.targetBase),
     // 观察基准（null = 未设置）：存解析后的基准日期与净值，不依赖 navHistory 存活
-    watchBase: sanitizeWatchBase(fund.watchBase)
+    watchBase: sanitizeWatchBase(fund.watchBase),
+    // F10 跟踪指数（'' = 未获取）：盘中对标标的默认来源（指数基金）
+    indexCode: typeof fund.indexCode === 'string' ? fund.indexCode.trim().slice(0, 12) : '',
+    indexName: typeof fund.indexName === 'string' ? fund.indexName.trim().slice(0, 30) : '',
+    // 盘中对标标的（null = 跟随默认）：用户自定义 { code, name }，覆盖 F10 指数/AU9999 默认
+    ...sanitizeProxyIndex(fund.proxyIndex)
   };
+}
+
+/** 对标标的清洗：代码 4–8 位字母数字才保留，否则置 null（跟随默认对标） */
+function sanitizeProxyIndex(raw) {
+  const proxy = raw && typeof raw === 'object' ? raw : null;
+  const code = proxy ? String(proxy.code || '').trim().toUpperCase() : '';
+  if (!isValidProxyCode(code)) return { proxyIndex: null };
+  return { proxyIndex: { code, name: String((proxy && proxy.name) || '').trim().slice(0, 30) } };
 }
 
 /** 观察基准清洗：日期格式合法且净值 > 0 才保留，否则置 null */

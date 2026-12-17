@@ -190,15 +190,14 @@ check('holdingsPage：本地净值不足时加权汇总不显示', () => {
   assert.doesNotMatch(html, /period-weighted/);
 });
 
-check('holdingsPage：盘中估值行渲染（估值数值 + 预估涨跌 + 时间）', () => {
+check('holdingsPage：盘中参考行渲染（对标名称 + 实时涨跌 + 估算标注）', () => {
   const html = views.holdingsPage(state, metricsMap, {
     filterState: null,
-    estimates: new Map([['110022', { gsz: 1.5123, gszzl: 0.82, gztime: '2026-12-08 14:30' }]])
+    proxies: new Map([[fund.id, { code: '000930', name: '中证消费', custom: false, price: 8123.4, changePct: 0.82 }]])
   });
-  assert.match(html, /盘中估值/);
-  assert.match(html, /1\.5123/);
+  assert.match(html, /盘中参考 · 中证消费/);
   assert.match(html, /\+0\.82%/);
-  assert.match(html, /14:30/);
+  assert.match(html, /估算/);
 });
 
 check('holdingsPage：估值水平胶囊渲染', () => {
@@ -224,6 +223,24 @@ check('detailPage：详情页全部卡片结构', () => {
   assert.match(html, /交易记录/);
   assert.match(html, /持仓管理/);
   assert.match(html, /目标净值/); // targetNav=1.8 已设置
+});
+
+check('detailPage：盘中参考卡显示对标标的与实时涨跌', () => {
+  const indexedFund = { ...buildFund(), indexCode: '000930', indexName: '中证消费' };
+  const m = computeFundMetrics(indexedFund);
+  const html = views.detailPage(m, null, { proxyQuote: { code: '000930', name: '中证消费', custom: false, price: 8123.4, changePct: -0.53 } });
+  assert.match(html, /盘中参考/);
+  assert.match(html, /中证消费/);
+  assert.match(html, /−0\.53%|-0\.53%/);
+  assert.match(html, /设置对标标的/);
+  assert.doesNotMatch(html, /恢复默认对标/); // 默认对标无恢复按钮
+});
+
+check('detailPage：债券基金不显示盘中参考卡', () => {
+  const bondFund = { ...buildFund(), assetClass: 'BOND', ftype: '债券型-混合' };
+  const m = computeFundMetrics(bondFund);
+  const html = views.detailPage(m);
+  assert.doesNotMatch(html, /盘中参考/);
 });
 
 check('detailPage：锁定类基金显示宏观方向卡而非规则锚点，无峰值卡', () => {
@@ -351,7 +368,7 @@ check('strategyPage：寻优结果列表（候选单选 + 保存为该基金方�
   assert.match(html, /止损 10% · 止盈 25% · 卖出比例 40% · 移动止盈 8%/);
   assert.match(html, /补仓 5%→800 · 10%→1000 · 15%→1200/);
   assert.match(html, /超额 \+6\.10%/);
-  assert.match(html, /不含交易费率与分红再投入/);
+  assert.match(html, /不含交易费率 · 分红按累计净值口径再投入/);
   assert.match(html, /data-action="save-fund-strategy"/);
   assert.match(html, /保存为该基金方案/);
   assert.match(html, /共回测 806 组/);

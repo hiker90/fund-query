@@ -15,6 +15,10 @@ import {
   computeValuationLevel,
   fundAssetKind,
   isOverseasFtype,
+  isTradingTime,
+  isValidProxyCode,
+  proxyEligible,
+  resolveProxy,
   isWeekday,
   mergeNavHistory,
   navChartHit,
@@ -1240,6 +1244,46 @@ test('回测：时间段过滤（startDate/endDate 截取样本，自选区间�
   assert.equal(badDate.sampleSize, 30);
 });
 
+test('回测：分红再投（cumNav 口径）——除息日按当日净值再投入，成本摊薄、invested 不变', () => {
+  // 10 天平盘 1.0 → 第 11 天除息：nav 1.0→0.97（每份分红 0.03），cumNav 保持 1.0；
+  // 随后净值修复回 1.0，cumNav = 1.03。首日全仓 10000 元 = 10000 份，
+  // 分红再投 = 10000×0.03 = 300 元 → 买入 300/0.97 份，总份额 ≈ 10309.28
+  const points = [];
+  for (let i = 0; i < 10; i++) points.push({ date: `2026-01-${String(i + 1).padStart(2, '0')}`, nav: 1.0, cumNav: 1.0 });
+  points.push({ date: '2026-01-11', nav: 0.97, cumNav: 1.0 });
+  for (let i = 11; i < 25; i++) points.push({ date: `2026-01-${String(i + 1).padStart(2, '0')}`, nav: 1.0, cumNav: 1.03 });
+  const result = backtestStrategy(points, DEFAULT_STRATEGY);
+  assert.equal(result.ok, true);
+  assert.equal(result.counts.dividends, 1, '一次分红事件');
+  assert.equal(result.counts.stopLoss + result.counts.takeProfit + result.counts.trailing + result.counts.addBuys, 0, '0.97 高于补仓触发价 0.95，无策略触发');
+  assert.equal(result.totalInvested, 10000, '再投入不计入 invested');
+  closeTo(result.dividendTotal, 300, 0.01, '分红金额');
+  closeTo(result.finalMarketValue, 10000 * (1 + 0.03 / 0.97), 0.5, '再投份额按除息日净值买入后修复回 1.0');
+  closeTo(result.totalReturnPct, ((10000 * (1 + 0.03 / 0.97) - 10000) / 10000) * 100, 0.05, '总收益含再投增益');
+  closeTo(result.buyHoldReturnPct, 3, 0.01, '买入持有按累计净值口径 1.0→1.03');
+});
+
+test('回测：无 cumNav 的旧数据序列 → 不建模分红，行为与旧口径一致', () => {
+  const values = [];
+  for (let i = 0; i < 10; i++) values.push(1.0);
+  values.push(0.97);
+  for (let i = 11; i < 25; i++) values.push(1.0);
+  const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
+  assert.equal(result.counts.dividends, 0);
+  assert.equal(result.dividendTotal, 0);
+  closeTo(result.totalReturnPct, 0, 0.01, '无分红建模时平盘往返收益为 0');
+  closeTo(result.buyHoldReturnPct, 0, 0.01, '回退单位净值口径');
+});
+
+test('回测：cumNav 舍入噪声（<5e-4）不误判为分红', () => {
+  const points = [];
+  for (let i = 0; i < 12; i++) points.push({ date: `2026-01-${String(i + 1).padStart(2, '0')}`, nav: 1.0, cumNav: 1.0 });
+  points.push({ date: '2026-01-13', nav: 1.0, cumNav: 1.0001 });
+  for (let i = 13; i < 25; i++) points.push({ date: `2026-01-${String(i + 1).padStart(2, '0')}`, nav: 1.0, cumNav: 1.0001 });
+  const result = backtestStrategy(points, DEFAULT_STRATEGY);
+  assert.equal(result.counts.dividends, 0, 'ΔcumNav−Δnav = 1e-4 低于阈值');
+});
+
 test('回测：单日急跌破止损线 → 清仓离场，无补仓（补仓只在持仓时执行）', () => {
   // 首日 1.0 全仓买入 10000 元 = 10000 份；次日 0.85 ≤ 止损线 0.88 → 按 0.85 清仓
   const values = [1.0, 0.85];
@@ -1290,7 +1334,7 @@ test('回测：先跌 5%/10% 再反弹 → 两档补仓、成本摊低、收益�
 test('回测：缓幅震荡无信号 → 策略收益 ≈ 买入持有，触发次数全零', () => {
   const values = Array.from({ length: 20 }, (_, i) => 1.0 + 0.002 * i); // 缓涨至 1.038
   const result = backtestStrategy(navSeries(values), DEFAULT_STRATEGY);
-  assert.deepEqual(result.counts, { stopLoss: 0, takeProfit: 0, trailing: 0, addBuys: 0 });
+  assert.deepEqual(result.counts, { stopLoss: 0, takeProfit: 0, trailing: 0, addBuys: 0, dividends: 0 });
   closeTo(result.totalReturnPct, result.buyHoldReturnPct, 0.01, 'totalReturnPct vs buyHold');
 });
 
@@ -1749,6 +1793,27 @@ test('mergeNavHistory：现有历史为 null/非数组不报错', () => {
   assert.equal(merged.length, 1);
 });
 
+test('mergeNavHistory：cumNav 累计净值逐点保留，同日接口优先、缺失沿用已有值', () => {
+  const merged = mergeNavHistory(
+    [{ date: '2026-12-04', nav: 1.0, cumNav: 2.0 }, { date: '2026-12-05', nav: 1.2 }],
+    [{ date: '2026-12-04', nav: 1.05, cumNav: 2.05 }, { date: '2026-12-05', nav: 1.2, cumNav: 2.25 }, { date: '2026-12-06', nav: 1.3 }]
+  );
+  assert.deepEqual(merged.map((p) => p.date), ['2026-12-04', '2026-12-05', '2026-12-06']);
+  assert.deepEqual(merged.map((p) => p.cumNav), [2.05, 2.25, undefined], '接口 cumNav 权威，无 cumNav 点不携带字段');
+
+  // 同日接口缺 cumNav 时沿用本地已有值（分红信息不丢）
+  const m2 = mergeNavHistory(
+    [{ date: '2026-12-04', nav: 1.0, cumNav: 2.0 }],
+    [{ date: '2026-12-04', nav: 1.05 }]
+  );
+  assert.equal(m2[0].nav, 1.05);
+  assert.equal(m2[0].cumNav, 2.0);
+
+  // 非法 cumNav（≤0/非数值）不携带
+  const m3 = mergeNavHistory([], [{ date: '2026-12-04', nav: 1.0, cumNav: 0 }, { date: '2026-12-05', nav: 1.1, cumNav: 'x' }]);
+  assert.deepEqual(m3, [{ date: '2026-12-04', nav: 1.0 }, { date: '2026-12-05', nav: 1.1 }]);
+});
+
 // ===== localStorage 体积监控（storageUsage）=====
 
 test('storageUsage：字节数与配额口径', () => {
@@ -1984,6 +2049,66 @@ test('寻优：样本不足 ok:false；稳健评分抗单段过拟合（劣段�
   result.candidates.forEach((c) => {
     assert.equal(Math.min(...c.segScores) <= c.score, true, '中位数 ≥ 最差段得分');
   });
+});
+
+// ===== 盘中对标标的（proxy）=====
+
+test('isTradingTime：A股连续竞价时段（周末/午休/盘外排除）', () => {
+  // 周三（getDay=3）
+  assert.equal(isTradingTime(new Date('2026-12-16T09:30:00')), true, '09:30 开盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T11:29:00')), true, '11:29 仍在早盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T11:30:00')), false, '11:30 午休开始');
+  assert.equal(isTradingTime(new Date('2026-12-16T12:59:00')), false, '12:59 仍在午休');
+  assert.equal(isTradingTime(new Date('2026-12-16T13:00:00')), true, '13:00 午盘开盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T14:59:00')), true, '14:59 仍在午盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T15:00:00')), false, '15:00 收盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T08:00:00')), false, '盘前');
+  assert.equal(isTradingTime(new Date('2026-12-19T10:00:00')), false, '周六不交易');
+  assert.equal(isTradingTime(new Date('2026-12-20T10:00:00')), false, '周日不交易');
+});
+
+test('proxyEligible：EQUITY/GOLD 支持，BOND/OVERSEAS 排除', () => {
+  assert.equal(proxyEligible({ assetClass: 'EQUITY', ftype: '指数型-股票' }), true);
+  assert.equal(proxyEligible({ assetClass: 'GOLD', ftype: '指数型-其他' }), true);
+  assert.equal(proxyEligible({ assetClass: 'BOND', ftype: '债券型-混合' }), false);
+  assert.equal(proxyEligible({ assetClass: 'EQUITY', ftype: 'QDII' }), false, '海外/QDII 不做盘中参考');
+  assert.equal(proxyEligible(null), false);
+});
+
+test('isValidProxyCode：6 位指数/ETF 代码与 4–8 位字母数字合法', () => {
+  assert.equal(isValidProxyCode('000300'), true);
+  assert.equal(isValidProxyCode('510300'), true);
+  assert.equal(isValidProxyCode('AU9999'), true);
+  assert.equal(isValidProxyCode('abc123'), true);
+  assert.equal(isValidProxyCode('12345'), false, '5 位不合法');
+  assert.equal(isValidProxyCode('1234567 89'.slice(0, 9)), false, '9 位不合法');
+  assert.equal(isValidProxyCode(''), false);
+  assert.equal(isValidProxyCode(null), false);
+});
+
+test('resolveProxy：自定义优先 > 黄金默认 AU9999 > 跟踪指数 > 无对标', () => {
+  // 自定义覆盖默认
+  const custom = resolveProxy({ assetClass: 'GOLD', ftype: '指数型-其他', proxyIndex: { code: '518880', name: '黄金ETF' } });
+  assert.deepEqual(custom, { code: '518880', name: '黄金ETF', custom: true });
+
+  // 黄金基金默认 AU9999
+  assert.deepEqual(resolveProxy({ assetClass: 'GOLD', ftype: '指数型-其他' }), { code: 'AU9999', name: '黄金9999', custom: false });
+
+  // 指数基金默认跟踪指数（F10 落库的 indexCode/indexName）
+  assert.deepEqual(
+    resolveProxy({ assetClass: 'EQUITY', ftype: '指数型-股票', indexCode: '399997', indexName: '中证白酒' }),
+    { code: '399997', name: '中证白酒', custom: false }
+  );
+
+  // 主动/行业基金无 indexCode 且未自定义 → null
+  assert.equal(resolveProxy({ assetClass: 'EQUITY', ftype: '混合型-偏股' }), null);
+
+  // 非法自定义代码回退默认（黄金）
+  const bad = resolveProxy({ assetClass: 'GOLD', ftype: '指数型-其他', proxyIndex: { code: '12', name: '' } });
+  assert.equal(bad.custom, false);
+
+  // 债券/海外基金恒为 null
+  assert.equal(resolveProxy({ assetClass: 'BOND', ftype: '债券型-混合', proxyIndex: { code: '000300', name: '' } }), null);
 });
 
 console.log(`\n${passed} 通过，${failed} 失败`);
