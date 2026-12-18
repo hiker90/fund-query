@@ -190,14 +190,24 @@ check('holdingsPage：本地净值不足时加权汇总不显示', () => {
   assert.doesNotMatch(html, /period-weighted/);
 });
 
-check('holdingsPage：盘中参考行渲染（对标名称 + 实时涨跌 + 估算标注）', () => {
+check('holdingsPage：盘中参考行渲染（对标名称 + 实时涨跌 + 估算时间标注）', () => {
   const html = views.holdingsPage(state, metricsMap, {
     filterState: null,
-    proxies: new Map([[fund.id, { code: '000930', name: '中证消费', custom: false, price: 8123.4, changePct: 0.82 }]])
+    proxies: new Map([[fund.id, { code: '000930', name: '中证消费', custom: false, price: 8123.4, changePct: 0.82, updatedAt: Date.UTC(2026, 11, 17, 2, 5) }]])
   });
   assert.match(html, /盘中参考 · 中证消费/);
   assert.match(html, /\+0\.82%/);
+  assert.match(html, /估算 10:05/, '更新时间按北京 UTC+8 显示 HH:MM');
+});
+
+check('holdingsPage：行情缺失时盘中参考行降级显示「—」占位（不隐藏）', () => {
+  const html = views.holdingsPage(state, metricsMap, {
+    filterState: null,
+    proxies: new Map([[fund.id, { code: 'NDX100', name: '纳斯达克100指数', custom: false, price: 0, changePct: null, updatedAt: 0 }]])
+  });
+  assert.match(html, /盘中参考 · 纳斯达克100指数/);
   assert.match(html, /估算/);
+  assert.doesNotMatch(html, /盘中参考 · 纳斯达克100指数<\/span>\s*<b class="num\s*\w+"\s*>\s*[+-]/, '无数据时不显示涨跌数值');
 });
 
 check('holdingsPage：估值水平胶囊渲染', () => {
@@ -241,6 +251,16 @@ check('detailPage：债券基金不显示盘中参考卡', () => {
   const m = computeFundMetrics(bondFund);
   const html = views.detailPage(m);
   assert.doesNotMatch(html, /盘中参考/);
+});
+
+check('detailPage：无默认对标的非债基金仍显示盘中参考卡与设置入口', () => {
+  const activeFund = { ...buildFund(), ftype: '混合型-偏股' }; // 无 indexCode/proxyIndex
+  const m = computeFundMetrics(activeFund);
+  const html = views.detailPage(m);
+  assert.match(html, /盘中参考/);
+  assert.match(html, /无默认对标标的/);
+  assert.match(html, /设置对标标的/);
+  assert.doesNotMatch(html, /恢复默认对标/);
 });
 
 check('detailPage：锁定类基金显示宏观方向卡而非规则锚点，无峰值卡', () => {
@@ -443,6 +463,31 @@ check('macroPage：数据态渲染速览 + 七张指标卡', () => {
   assert.match(html, /通胀与景气/);
   assert.match(html, /COMEX 黄金/);
   assert.match(html, /NYMEX 原油/);
+  assert.match(html, /板块热力图/);
+  assert.match(html, /板块数据暂不可用/); // 未传 sectors 时的占位态
+});
+
+check('macroPage：板块热力图极值聚焦与展开全部', () => {
+  const mk = (i) => ({ code: `BK${String(i).padStart(4, '0')}`, name: `板块${i}`, changePct: (i % 9) - 4, upCount: i, downCount: 1, leader: '领涨股', leaderPct: 9.9 });
+  const sectors = Array.from({ length: 50 }, (_, i) => mk(i));
+  const html = views.macroPage(SAMPLE_MACRO, { sectors });
+  assert.match(html, /全市场宽度：上涨 \d+ 家/);
+  assert.match(html, /展开全部 50 个板块/);
+  assert.match(html, /hm-up-\d/);
+  assert.match(html, /hm-down-\d/);
+  // 极值模式只渲染 40 格（涨跌各前 20）
+  assert.equal((html.match(/hm-cell /g) || []).length, 40);
+  const expanded = views.macroPage(SAMPLE_MACRO, { sectors, sectorExpanded: true });
+  assert.equal((expanded.match(/hm-cell /g) || []).length, 50);
+  assert.doesNotMatch(expanded, /展开全部/);
+});
+
+check('弹层模板：板块详情 sheet', () => {
+  const body = views.sectorSheet({ code: 'BK1356', name: '集成电路制造', changePct: 1.77, upCount: 7, downCount: 0, leader: '华虹宏力', leaderPct: 4.84 }).body;
+  assert.match(body, /板块涨跌/);
+  assert.match(body, /\+1\.77%/);
+  assert.match(body, /领涨股/);
+  assert.match(body, /华虹宏力/);
 });
 
 check('弹层模板：period / target / watch / sip sheet', () => {
@@ -450,6 +495,13 @@ check('弹层模板：period / target / watch / sip sheet', () => {
   assert.match(views.targetSheet(fund).body, /save-target/);
   assert.match(views.watchSheet(fund).body, /save-watch/);
   assert.match(views.sipSheet(fund, '2026-12-08').body, /save-sip/);
+  const proxyBody = views.proxySheet(fund).body;
+  assert.match(proxyBody, /save-proxy/);
+  assert.match(proxyBody, /data-role="proxy-suggest"/); // 联想候选列表容器
+  const suggest = views.proxySuggestHtml([{ code: 'NDX100', name: '纳斯达克100', typeName: '指数', quoteId: '100.NDX100' }]);
+  assert.match(suggest, /pick-proxy/);
+  assert.match(suggest, /纳斯达克100/);
+  assert.match(suggest, /NDX100 · 指数/);
   const peakBody = views.peakSheet(fund, { effectiveStart: '2026-01-01', minDate: '2025-06-01' }).body;
   assert.match(peakBody, /save-peak/);
   assert.match(peakBody, /min="2025-06-01"/); // 起点仅限本地最早净值日之后

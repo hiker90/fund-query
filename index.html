@@ -17,6 +17,9 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="FundPilot" />
     <meta name="format-detection" content="telephone=no" />
+    <!-- push2 行情接口开启 Referer 防盗链：非东财域 Referer 会被直接断连，
+         JSONP <script> 兜底链路必须不带 Referer 才能通过（fetch 的 Origin 无法去除） -->
+    <meta name="referrer" content="no-referrer" />
     <meta name="color-scheme" content="light dark" />
 
     <link rel="manifest" href="./manifest.webmanifest" />

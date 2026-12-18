@@ -28,7 +28,7 @@ import {
   validateStrategy
 } from './strategy.js';
 import { fetchQuotes, fetchFundBasicInfo, fetchNavHistory, isFundCode } from './quote.js';
-import { fetchMacroData, fetchKlineClose, fetchProxyQuotes } from './macro.js';
+import { fetchMacroData, fetchKlineClose, fetchProxyQuotes, fetchProxySuggestions, fetchSectorQuotes } from './macro.js';
 import * as views from './views.js';
 import {
   confirmDialog,
@@ -274,10 +274,13 @@ async function backfillAllHistories(funds) {
 
 // ===== 盘中对标行情（push2 实时涨跌，替代已下线的场外基金官方估值）=====
 // 仅交易时段（isTradingTime）拉取与展示；内存缓存 60 秒（盘中 1 分钟自动刷新），禁止写 localStorage。
-const proxyQuoteCache = new Map(); // 对标代码 → { quote, fetchedAt }；quote 为 null 表示近期无有效行情
+const proxyQuoteCache = new Map(); // 对标代码 → { quote: 上次成功行情|null, lastGoodAt, lastTryAt }；失败降级保留 quote 不置空
 const PROXY_QUOTE_TTL_MS = 60 * 1000;
 let proxyLoading = false;
-let proxyQuotesMap = new Map(); // 渲染快照：fundId → { code, name, custom, price, changePct }
+let proxyQuotesMap = new Map(); // 渲染快照：fundId → { code, name, custom, price, changePct, updatedAt }
+
+/** 北京时间当日序号（UTC+8），用于丢弃跨日的陈旧行情（昨日涨跌对今日无参考意义） */
+const bjDaySeq = (ts) => Math.floor((ts + 8 * 3600 * 1000) / 86400000);
 
 function buildProxyQuotesMap() {
   const map = new Map();
@@ -287,8 +290,11 @@ function buildProxyQuotesMap() {
     const proxy = resolveProxy(fund);
     if (!proxy) continue;
     const cached = proxyQuoteCache.get(proxy.code);
-    if (cached && cached.quote && now - cached.fetchedAt < PROXY_QUOTE_TTL_MS) {
-      map.set(fund.id, { ...proxy, price: cached.quote.price, changePct: cached.quote.changePct });
+    // 交易时段内始终渲染该行：有当日成功数据展示涨跌，否则占位「—」（拉取失败降级不置空，跨日数据丢弃）
+    if (cached && cached.quote && bjDaySeq(cached.lastGoodAt) === bjDaySeq(now)) {
+      map.set(fund.id, { ...proxy, price: cached.quote.price, changePct: cached.quote.changePct, updatedAt: cached.lastGoodAt });
+    } else {
+      map.set(fund.id, { ...proxy, price: 0, changePct: null, updatedAt: 0 });
     }
   }
   return map;
@@ -296,10 +302,10 @@ function buildProxyQuotesMap() {
 
 let lastProxyMapKey = '';
 
-/** 对标行情快照签名：fundId + 涨跌幅拼接，内容无变化时不触发重渲染（防 render↔loadProxyQuotes 互调循环） */
+/** 对标行情快照签名：fundId + 涨跌幅 + 更新时间拼接，内容无变化时不触发重渲染（防 render↔loadProxyQuotes 互调循环） */
 function proxyMapKey(map) {
   let key = '';
-  for (const [id, quote] of map) key += `${id}:${quote.changePct};`;
+  for (const [id, quote] of map) key += `${id}:${quote.changePct}:${quote.updatedAt};`;
   return key;
 }
 
@@ -328,17 +334,29 @@ async function loadProxyQuotes({ force = false } = {}) {
     const proxy = resolveProxy(fund);
     if (!proxy) continue;
     const cached = proxyQuoteCache.get(proxy.code);
-    if (force || !cached || now - cached.fetchedAt >= PROXY_QUOTE_TTL_MS) staleCodes.add(proxy.code);
+    if (force || !cached || now - cached.lastTryAt >= PROXY_QUOTE_TTL_MS) staleCodes.add(proxy.code);
   }
   if (staleCodes.size > 0) {
     proxyLoading = true;
     try {
       const fetched = await fetchProxyQuotes([...staleCodes]);
       for (const code of staleCodes) {
-        proxyQuoteCache.set(code, { quote: fetched.get(code) || null, fetchedAt: now });
+        const quote = fetched.get(code);
+        const prev = proxyQuoteCache.get(code);
+        proxyQuoteCache.set(code, quote
+          ? { quote, lastGoodAt: now, lastTryAt: now }
+          : { quote: (prev && prev.quote) || null, lastGoodAt: (prev && prev.lastGoodAt) || 0, lastTryAt: now });
       }
     } catch {
-      // 拉取失败静默：本轮不显示参考行，下个刷新周期重试
+      // 拉取失败：仅刷新尝试时间（下轮再试），保留上次成功数据降级展示，不置空
+      for (const code of staleCodes) {
+        const prev = proxyQuoteCache.get(code);
+        proxyQuoteCache.set(code, {
+          quote: (prev && prev.quote) || null,
+          lastGoodAt: (prev && prev.lastGoodAt) || 0,
+          lastTryAt: now
+        });
+      }
     } finally {
       proxyLoading = false;
     }
@@ -367,6 +385,30 @@ async function loadMacro({ force = false } = {}) {  if (macroLoading) return;
 }
 
 const app = document.getElementById('app');
+
+// ===== 板块热力图（宏观页）：内存缓存 5 分钟在 macro.js::sectorCache，展开态为模块态不持久化 =====
+let sectorQuotes = null;
+let sectorLoading = false;
+let sectorExpanded = false;
+
+async function loadSectorQuotes({ force = false } = {}) {
+  if (sectorLoading) return;
+  sectorLoading = true;
+  if (parseRoute().name === 'macro' && sectorQuotes) render();
+  try {
+    sectorQuotes = await fetchSectorQuotes({ force });
+  } catch {
+    // 拉取失败静默：保留上次成功数据（模块态），下个刷新周期重试
+  }
+  sectorLoading = false;
+  if (parseRoute().name === 'macro') render();
+}
+
+function openSector(code) {
+  const sector = (sectorQuotes || []).find((s) => s.code === code);
+  if (!sector) return;
+  showSheet(views.sectorSheet(sector));
+}
 
 function parseRoute() {
   const hash = String(location.hash || '').replace(/^#/, '');
@@ -439,12 +481,18 @@ function render() {
     app.innerHTML = views.dataPage(state, store.storageUsage(state));
   } else if (route.name === 'macro') {
     currentFundId = null;
-    app.innerHTML = views.macroPage(macroData, { refreshing: macroLoading });
+    app.innerHTML = views.macroPage(macroData, {
+      refreshing: macroLoading,
+      sectors: sectorQuotes,
+      sectorsRefreshing: sectorLoading,
+      sectorExpanded
+    });
     if (!macroData && !macroLoading) {
       loadMacro().catch((error) => {
         toast(`宏观数据加载失败：${error.message}`, 'error');
       });
     }
+    loadSectorQuotes().catch(() => {});
   } else {
     currentFundId = null;
     app.innerHTML = views.holdingsPage(state, buildMetricsMap(), {
@@ -826,7 +874,7 @@ function handleProxy(form) {
   const code = String(form.elements.proxyCode.value || '').trim().toUpperCase();
   const name = String(form.elements.proxyName.value || '').trim();
   if (!isValidProxyCode(code)) {
-    toast('请输入有效的对标代码：6 位指数/ETF 代码或 AU9999', 'error');
+    toast('请输入有效的对标代码：6 位指数/ETF 代码，或国际指数代码（如 NDX100、HSI）', 'error');
     return;
   }
   fund.proxyIndex = { code, name };
@@ -846,6 +894,50 @@ function clearProxy(fundId) {
   loadProxyQuotes({ force: true }).catch(() => {});
   const proxy = resolveProxy(fund);
   toast(proxy ? `已恢复默认对标 ${proxy.name || proxy.code}` : '已清除自定义对标标的', 'success');
+}
+
+// 对标标的搜索联想：输入 ≥2 字符防抖 300ms 后拉取候选列表，点选回填（pick-proxy）
+let proxySuggestTimer = null;
+let proxySuggestSeq = 0; // 请求序号：连续输入/点选后丢弃过期联想响应
+
+function handleProxyCodeInput(form) {
+  clearTimeout(proxySuggestTimer);
+  const seq = ++proxySuggestSeq;
+  proxySuggestTimer = setTimeout(async () => {
+    const box = form.querySelector('[data-role="proxy-suggest"]');
+    const input = form.elements.proxyCode;
+    if (!box || !input) return;
+    const q = String(input.value || '').trim();
+    if (q.length < 2) {
+      box.innerHTML = '';
+      box.hidden = true;
+      return;
+    }
+    try {
+      const list = await fetchProxySuggestions(q);
+      if (seq !== proxySuggestSeq) return; // 期间有新输入或已点选，丢弃过期响应
+      box.innerHTML = views.proxySuggestHtml(list);
+      box.hidden = list.length === 0;
+    } catch {
+      // 联想失败静默：不阻塞手动输入保存
+      if (seq !== proxySuggestSeq) return;
+      box.innerHTML = '';
+      box.hidden = true;
+    }
+  }, 300);
+}
+
+function pickProxySuggestion(target) {
+  proxySuggestSeq++; // 使在途联想响应失效
+  const form = target.closest('[data-form="save-proxy"]');
+  if (!form) return;
+  form.elements.proxyCode.value = String(target.dataset.code || '');
+  form.elements.proxyName.value = String(target.dataset.name || '');
+  const box = form.querySelector('[data-role="proxy-suggest"]');
+  if (box) {
+    box.innerHTML = '';
+    box.hidden = true;
+  }
 }
 
 // ===== 净值走势触摸查看 =====
@@ -1823,6 +1915,14 @@ document.addEventListener('click', (event) => {
         .finally(() => {
           if (parseRoute().name === 'macro') render();
         });
+      loadSectorQuotes({ force: true }).catch(() => {});
+      break;
+    case 'toggle-sector-expand':
+      sectorExpanded = !sectorExpanded;
+      render();
+      break;
+    case 'open-sector':
+      openSector(target.dataset.code);
       break;
     case 'alloc-tab':
       // 配置页标签切换（三资产 / 自定义分类），UI 临时状态不持久化
@@ -2075,6 +2175,9 @@ document.addEventListener('click', (event) => {
     case 'open-proxy':
       openProxy(target.dataset.fund);
       break;
+    case 'pick-proxy':
+      pickProxySuggestion(target);
+      break;
     case 'clear-proxy':
       clearProxy(target.dataset.fund);
       break;
@@ -2257,6 +2360,11 @@ document.addEventListener('input', (event) => {
   // 交易 sheet 日期变化 → 实时更新 nav hint
   if (event.target.matches('[name="date"]') && document.querySelector('form[data-form="add-trade"]')) {
     updateTradeNavHint();
+  }
+
+  // 对标标的代码输入 → 搜索联想候选列表（防抖在 handleProxyCodeInput 内）
+  if (event.target.matches('[name="proxyCode"]') && event.target.closest('[data-form="save-proxy"]')) {
+    handleProxyCodeInput(event.target.closest('[data-form="save-proxy"]'));
   }
 });
 

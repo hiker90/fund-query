@@ -707,37 +707,39 @@ export function fundAssetKind(fund) {
 // ===== 盘中对标标的（proxy）=====
 
 /**
- * A 股连续竞价时段判定（北京时间，本地时钟）：周一~周五 09:30–11:30 / 13:00–15:00。
- * 法定节假日无法离线判定，由收盘后行情不再更新自然兜底（收盘价涨跌显示到 15:00 后不刷新）。
+ * A 股连续竞价时段判定：统一按中国标准时间（UTC+8）计算，与设备时区无关。
+ * 周一~周五 09:30–11:30 / 13:00–15:00；法定节假日无法离线判定，
+ * 由收盘后行情不再更新自然兜底（收盘价涨跌显示到 15:00 后不刷新）。
  */
 export function isTradingTime(date = new Date()) {
-  const day = date.getDay();
+  const bj = new Date(date.getTime() + (date.getTimezoneOffset() + 480) * 60000);
+  const day = bj.getDay();
   if (day === 0 || day === 6) return false;
-  const mins = date.getHours() * 60 + date.getMinutes();
+  const mins = bj.getHours() * 60 + bj.getMinutes();
   return (mins >= 570 && mins < 690) || (mins >= 780 && mins < 900);
 }
 
-/** 对标标的代码合法性：6 位指数/ETF 代码，或以字母开头 4–8 位字母数字（如 AU9999） */
+/** 对标标的代码合法性：6 位指数/ETF 代码，或以字母开头 2–8 位字母数字（如 AU9999、NDX100、HSI、SPX） */
 export function isValidProxyCode(code) {
   const value = String(code || '').trim();
-  return /^\d{6}$/.test(value) || /^[A-Za-z][A-Za-z0-9]{3,7}$/.test(value);
+  return /^\d{6}$/.test(value) || /^[A-Za-z][A-Za-z0-9]{1,7}$/.test(value);
 }
 
 /**
- * 基金是否支持盘中对标：QDII/海外与债券基金不显示（波动口径差异大/无意义），
- * 其余（权益/黄金）支持。
+ * 基金是否支持盘中对标：债券基金不显示（波动极小无参考意义），
+ * 其余（权益/黄金/QDII 海外）支持——海外基金默认对标 F10 跟踪指数
+ * （如纳指100 NDX100、恒生 HSI），行情走东财国际指数市场。
  */
 export function proxyEligible(fund) {
   if (!fund || typeof fund !== 'object') return false;
-  const kind = fundAssetKind(fund);
-  return kind === 'EQUITY' || kind === 'GOLD';
+  return fundAssetKind(fund) !== 'BOND';
 }
 
 /**
  * 解析基金的对标标的：
  * 1. 用户自定义 `fund.proxyIndex`（{ code, name }）优先（custom: true）；
  * 2. 黄金基金默认对标上金所 AU9999（黄金9999）；
- * 3. 权益基金默认对标 F10 跟踪指数（fund.indexCode，6 位数字时生效）；
+ * 3. 权益/海外基金默认对标 F10 跟踪指数（fund.indexCode，6 位数字或字母代码如 NDX100）；
  * 4. 无自定义且无默认（主动/行业基金未设置）→ null（不显示盘中参考行）。
  * @returns {null | {code: string, name: string, custom: boolean}}
  */
@@ -752,7 +754,7 @@ export function resolveProxy(fund) {
     return { code: 'AU9999', name: '黄金9999', custom: false };
   }
   const indexCode = String(fund.indexCode || '').trim();
-  if (/^\d{6}$/.test(indexCode)) {
+  if (isValidProxyCode(indexCode)) {
     return { code: indexCode, name: String(fund.indexName || '').trim(), custom: false };
   }
   return null;

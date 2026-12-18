@@ -2053,35 +2053,43 @@ test('寻优：样本不足 ok:false；稳健评分抗单段过拟合（劣段�
 
 // ===== 盘中对标标的（proxy）=====
 
-test('isTradingTime：A股连续竞价时段（周末/午休/盘外排除）', () => {
-  // 周三（getDay=3）
-  assert.equal(isTradingTime(new Date('2026-12-16T09:30:00')), true, '09:30 开盘');
-  assert.equal(isTradingTime(new Date('2026-12-16T11:29:00')), true, '11:29 仍在早盘');
-  assert.equal(isTradingTime(new Date('2026-12-16T11:30:00')), false, '11:30 午休开始');
-  assert.equal(isTradingTime(new Date('2026-12-16T12:59:00')), false, '12:59 仍在午休');
-  assert.equal(isTradingTime(new Date('2026-12-16T13:00:00')), true, '13:00 午盘开盘');
-  assert.equal(isTradingTime(new Date('2026-12-16T14:59:00')), true, '14:59 仍在午盘');
-  assert.equal(isTradingTime(new Date('2026-12-16T15:00:00')), false, '15:00 收盘');
-  assert.equal(isTradingTime(new Date('2026-12-16T08:00:00')), false, '盘前');
-  assert.equal(isTradingTime(new Date('2026-12-19T10:00:00')), false, '周六不交易');
-  assert.equal(isTradingTime(new Date('2026-12-20T10:00:00')), false, '周日不交易');
+test('isTradingTime：A股连续竞价时段（固定按北京 UTC+8 判定，与设备时区无关）', () => {
+  // 周三 2026-12-16（北京时间）：09:30 CST = 01:30Z，11:30 CST = 03:30Z，13:00 CST = 05:00Z，15:00 CST = 07:00Z
+  assert.equal(isTradingTime(new Date('2026-12-16T01:30:00Z')), true, '09:30 开盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T01:29:59Z')), false, '09:29:59 盘前');
+  assert.equal(isTradingTime(new Date('2026-12-16T03:29:00Z')), true, '11:29 仍在早盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T03:30:00Z')), false, '11:30 午休开始');
+  assert.equal(isTradingTime(new Date('2026-12-16T04:59:00Z')), false, '12:59 仍在午休');
+  assert.equal(isTradingTime(new Date('2026-12-16T05:00:00Z')), true, '13:00 午盘开盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T06:59:00Z')), true, '14:59 仍在午盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T07:00:00Z')), false, '15:00 收盘');
+  assert.equal(isTradingTime(new Date('2026-12-16T00:00:00Z')), false, '盘前');
+  assert.equal(isTradingTime(new Date('2026-12-19T02:00:00Z')), false, '周六（北京）不交易');
+  assert.equal(isTradingTime(new Date('2026-12-20T02:00:00Z')), false, '周日（北京）不交易');
+  // 跨设备时区一致性：同一时刻在不同时区 Date 上判定结果相同（北京周六 == UTC 周五晚）
+  assert.equal(isTradingTime(new Date('2026-12-19T17:30:00Z')), false, '北京周六凌晨（UTC 周五傍晚）不交易');
 });
 
-test('proxyEligible：EQUITY/GOLD 支持，BOND/OVERSEAS 排除', () => {
+test('proxyEligible：EQUITY/GOLD/OVERSEAS 支持，BOND 排除', () => {
   assert.equal(proxyEligible({ assetClass: 'EQUITY', ftype: '指数型-股票' }), true);
   assert.equal(proxyEligible({ assetClass: 'GOLD', ftype: '指数型-其他' }), true);
   assert.equal(proxyEligible({ assetClass: 'BOND', ftype: '债券型-混合' }), false);
-  assert.equal(proxyEligible({ assetClass: 'EQUITY', ftype: 'QDII' }), false, '海外/QDII 不做盘中参考');
+  assert.equal(proxyEligible({ assetClass: 'EQUITY', ftype: 'QDII' }), true, '海外/QDII 默认对标国际指数');
   assert.equal(proxyEligible(null), false);
 });
 
-test('isValidProxyCode：6 位指数/ETF 代码与 4–8 位字母数字合法', () => {
+test('isValidProxyCode：6 位指数/ETF 代码与字母开头 2–8 位字母数字合法（含短国际代码）', () => {
   assert.equal(isValidProxyCode('000300'), true);
   assert.equal(isValidProxyCode('510300'), true);
   assert.equal(isValidProxyCode('AU9999'), true);
   assert.equal(isValidProxyCode('abc123'), true);
-  assert.equal(isValidProxyCode('12345'), false, '5 位不合法');
-  assert.equal(isValidProxyCode('1234567 89'.slice(0, 9)), false, '9 位不合法');
+  assert.equal(isValidProxyCode('HSI'), true, '恒生指数 3 位字母代码');
+  assert.equal(isValidProxyCode('SPX'), true, '标普500 3 位字母代码');
+  assert.equal(isValidProxyCode('NDX'), true, '纳指综合 3 位字母代码');
+  assert.equal(isValidProxyCode('NDX100'), true);
+  assert.equal(isValidProxyCode('12345'), false, '5 位数字不合法');
+  assert.equal(isValidProxyCode('123456789'), false, '9 位不合法');
+  assert.equal(isValidProxyCode('A'), false, '单字符不合法');
   assert.equal(isValidProxyCode(''), false);
   assert.equal(isValidProxyCode(null), false);
 });
@@ -2100,6 +2108,12 @@ test('resolveProxy：自定义优先 > 黄金默认 AU9999 > 跟踪指数 > 无�
     { code: '399997', name: '中证白酒', custom: false }
   );
 
+  // 海外/QDII 基金默认对标国际指数（F10 INDEXCODE 字母代码，如纳指100 NDX100）
+  assert.deepEqual(
+    resolveProxy({ assetClass: 'EQUITY', ftype: '指数型-海外股票', indexCode: 'NDX100', indexName: '纳斯达克100指数' }),
+    { code: 'NDX100', name: '纳斯达克100指数', custom: false }
+  );
+
   // 主动/行业基金无 indexCode 且未自定义 → null
   assert.equal(resolveProxy({ assetClass: 'EQUITY', ftype: '混合型-偏股' }), null);
 
@@ -2107,7 +2121,7 @@ test('resolveProxy：自定义优先 > 黄金默认 AU9999 > 跟踪指数 > 无�
   const bad = resolveProxy({ assetClass: 'GOLD', ftype: '指数型-其他', proxyIndex: { code: '12', name: '' } });
   assert.equal(bad.custom, false);
 
-  // 债券/海外基金恒为 null
+  // 债券基金恒为 null
   assert.equal(resolveProxy({ assetClass: 'BOND', ftype: '债券型-混合', proxyIndex: { code: '000300', name: '' } }), null);
 });
 

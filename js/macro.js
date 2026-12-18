@@ -117,7 +117,8 @@ async function fetchJsonFallback(hosts, path, params) {
   }
   for (const host of hosts) {
     try {
-      return await fetchJsonp(buildUrl(host, path, params, { cb: 'cbMacro' }));
+      // cb 参数由 fetchJsonp 内部统一追加，此处重复添加会导致服务端取到字面量回调名而超时
+      return await fetchJsonp(buildUrl(host, path, params));
     } catch (error) {
       lastError = error;
     }
@@ -148,22 +149,63 @@ export async function fetchMacroQuotes() {
 }
 
 /**
- * 对标标的代码 → 候选市场优先级（0=深、1=沪；118=上金所单独处理）。
+ * 对标标的代码 → 候选市场优先级（0=深、1=沪、100=国际指数、118=上金所、124=港股）。
  * 沪深两市存在同码证券（如 000905 沪市=中证500 指数、深市=厦门港务股票），
  * 按代码板块前缀确定优先市场：000xxx 中证/上证指数优先沪市，399xxx 深市指数，
- * 5xxxxx 沪市 ETF/LOF，15/16xxxx 深市 ETF/LOF，其余沪深双查沪市优先。
+ * 5xxxxx 沪市 ETF/LOF，15/16xxxx 深市 ETF/LOF；字母代码走国际指数市场
+ * （美股/欧股/恒生=100，恒生科技等=124），AU9999 走上金所 118。
  */
 function proxyMarkets(code) {
-  if (/^39/.test(code)) return [0];
-  if (/^000|^88/.test(code)) return [1, 0];
-  if (/^5/.test(code)) return [1];
-  if (/^1[56]/.test(code)) return [0];
-  return [1, 0];
+  if (/^\d{6}$/.test(code)) {
+    if (/^39/.test(code)) return [0];
+    if (/^000|^88/.test(code)) return [1, 0];
+    if (/^5/.test(code)) return [1];
+    if (/^1[56]/.test(code)) return [0];
+    return [1, 0];
+  }
+  if (/^AU9999$/.test(code)) return [118];
+  return [100, 124];
 }
 
 function proxySecids(code) {
-  if (/^\d{6}$/.test(code)) return proxyMarkets(code).map((m) => `${m}.${code}`);
-  return [`118.${code}`];
+  return proxyMarkets(code).map((m) => `${m}.${code}`);
+}
+
+const SUGGEST_HOSTS = [
+  'https://searchadapter.eastmoney.com',
+  'https://searchcodetable.eastmoney.com'
+];
+
+/**
+ * 对标标的搜索联想：输入代码/名称/拼音 → 候选列表（仅指数与基金类，剔除个股）。
+ * searchadapter 无 CORS 头，直接走 JSONP（已验证 cb 参数支持）。
+ * @returns {Promise<Array<{code: string, name: string, typeName: string, quoteId: string}>>}
+ */
+export async function fetchProxySuggestions(input) {
+  const q = String(input || '').trim();
+  if (q.length < 2) return [];
+  const payload = await fetchJsonp(buildUrl(SUGGEST_HOSTS[0], '/api/suggest/get', { input: q, type: '14', count: '12' }));
+  const rows = (payload && payload.QuotationCodeTable && payload.QuotationCodeTable.Data) || [];
+  const out = [];
+  const seen = new Set();
+  for (const row of rows || []) {
+    const code = String(row && row.Code || '');
+    const quoteId = String(row && row.QuoteID || '');
+    const typeName = String(row && row.SecurityTypeName || '').trim();
+    const classify = String(row && row.Classify || '').trim();
+    const market = quoteId.split('.')[0];
+    const isIndex = typeName === '指数' || classify.includes('Index');
+    const isFund = classify === 'Fund' || typeName.includes('ETF') || typeName === '基金' || typeName.includes('LOF');
+    // 仅保留指数与 ETF/LOF 类候选（对标用途），且限定我们支持行情的市场
+    if (!isIndex && !isFund) continue;
+    if (!['0', '1', '100', '124', '118'].includes(market)) continue;
+    const key = quoteId || `${market}.${code}`;
+    if (!code || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ code, name: String(row.Name || '').trim() || code, typeName, quoteId: key });
+    if (out.length >= 8) break;
+  }
+  return out;
 }
 
 /**
@@ -192,13 +234,11 @@ export async function fetchProxyQuotes(codes) {
   }
   for (const code of list) {
     let row = null;
-    if (/^\d{6}$/.test(code)) {
-      for (const market of proxyMarkets(code)) {
-        const hit = byKey.get(`${market}.${code}`);
-        if (hit) {
-          row = hit;
-          break;
-        }
+    for (const market of proxyMarkets(code)) {
+      const hit = byKey.get(`${market}.${code}`);
+      if (hit) {
+        row = hit;
+        break;
       }
     }
     if (!row) row = firstByCode.get(code);
@@ -616,4 +656,80 @@ export async function fetchMacroData({ force = false, history = true } = {}) {
 export function clearMacroCache() {
   cache = null;
   economyCache = null;
+}
+
+// ===== 板块行情（行业板块当日涨跌，宏观页热力图数据源）=====
+
+const SECTOR_CACHE_TTL_MS = 5 * 60 * 1000;
+let sectorCache = null; // { sectors, at }
+
+/**
+ * 板块行情原始行清洗（纯函数，供单测）。
+ * f3 涨跌幅 / f12 板块代码 / f14 板块名称 / f104 上涨家数 / f105 下跌家数 / f128 领涨股 / f136 领涨股涨跌幅
+ */
+export function normalizeSectorRows(diff) {
+  const out = [];
+  for (const row of Array.isArray(diff) ? diff : []) {
+    if (!row || !row.f12 || !row.f14) continue;
+    const changePct = Number(row.f3);
+    if (!Number.isFinite(changePct)) continue;
+    const leaderPct = Number(row.f136);
+    out.push({
+      code: String(row.f12),
+      name: String(row.f14).trim(),
+      changePct,
+      upCount: Number.isFinite(Number(row.f104)) ? Number(row.f104) : 0,
+      downCount: Number.isFinite(Number(row.f105)) ? Number(row.f105) : 0,
+      leader: String(row.f128 || '').trim(),
+      leaderPct: Number.isFinite(leaderPct) ? leaderPct : null
+    });
+  }
+  return out;
+}
+
+/**
+ * 行业板块当日涨跌全量拉取（push2 clist，每页 100 条按 total 翻页，最多 6 页兜底）。
+ * 接口按 fid=f3 降序返回，单页失败重试一次后容忍跳过（保留已取页即可覆盖热力图极值）；
+ * 内存缓存 5 分钟（与宏观数据纪律一致），一页都没取到才向上抛错。
+ * @returns {Promise<Array<{code,name,changePct,upCount,downCount,leader,leaderPct}>>}
+ */
+export async function fetchSectorQuotes({ force = false } = {}) {
+  if (!force && sectorCache && Date.now() - sectorCache.at < SECTOR_CACHE_TTL_MS) {
+    return sectorCache.sectors;
+  }
+  const rows = [];
+  let total = Infinity;
+  for (let pn = 1; pn <= 6 && rows.length < total; pn++) {
+    let page = null;
+    for (let attempt = 0; attempt < 2 && !page; attempt++) {
+      try {
+        const payload = await fetchJsonFallback(QUOTE_HOSTS, '/api/qt/clist/get', {
+          pn: String(pn),
+          pz: '100',
+          po: '1',
+          np: '1',
+          fltt: '2',
+          invt: '2',
+          fid: 'f3',
+          fs: 'm:90+t:2',
+          fields: 'f3,f12,f14,f104,f105,f128,f136'
+        });
+        const data = payload && payload.data;
+        total = Number(data && data.total) || 0;
+        page = normalizeSectorRows(data && data.diff);
+      } catch {
+        // 单页失败静默重试/跳过
+      }
+    }
+    if (!page || page.length === 0) {
+      if (pn === 1) throw new Error('板块行情不可用');
+      break; // 后续页失败：保留已取数据（接口按涨跌幅降序，已含极值）
+    }
+    rows.push(...page);
+  }
+  const seen = new Set();
+  const sectors = rows.filter((s) => (seen.has(s.code) ? false : seen.add(s.code)));
+  if (sectors.length === 0) throw new Error('板块行情为空');
+  sectorCache = { sectors, at: Date.now() };
+  return sectors;
 }

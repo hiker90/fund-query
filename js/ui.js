@@ -46,6 +46,14 @@ export function toneClass(value) {
   return n > 0 ? 'up' : 'down';
 }
 
+/** 中国标准时间（UTC+8）时钟 HH:MM，与设备时区无关（盘中参考行的更新时间标注） */
+export function fmtCnClock(ts) {
+  const d = new Date(Number(ts) + (new Date(Number(ts)).getTimezoneOffset() + 480) * 60000);
+  if (!Number.isFinite(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function fmtDate(iso) {
   if (!iso) return '—';
   const parts = String(iso).split('-');

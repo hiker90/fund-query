@@ -3,6 +3,7 @@
  */
 import {
   esc,
+  fmtCnClock,
   fmtDate,
   fmtMoney,
   fmtNav,
@@ -122,16 +123,21 @@ function attentionCardHtml(metricsList) {
     </section>`;
 }
 
-/** 盘中对标参考行：交易时段显示对标标的（跟踪指数/ETF/上金所现货）实时涨跌；无数据不渲染 */
+/**
+ * 盘中对标参考行：交易时段始终渲染（app 层 isTradingTime 门控）。
+ * 标注更新时间（HH:MM，中国时区）；行情缺失/拉取失败显示「—」占位，不隐藏该行。
+ */
 function proxyHtml(proxy) {
   if (!proxy) return '';
-  const pct = num(proxy.changePct);
+  const hasData = Number.isFinite(proxy.changePct);
+  const pct = hasData ? Number(proxy.changePct) : null;
   const label = proxy.name || proxy.code;
+  const time = hasData && proxy.updatedAt ? fmtCnClock(proxy.updatedAt) : '';
   return `
     <div class="fund-est">
       <span>盘中参考 · ${esc(label)}</span>
-      <b class="num ${toneClass(pct)}">${fmtPct(pct, { signed: true })}</b>
-      <small>估算</small>
+      <b class="num ${hasData ? toneClass(pct) : ''}">${hasData ? fmtPct(pct, { signed: true }) : '—'}</b>
+      <small>${time ? `估算 ${time}` : '估算'}</small>
     </div>`;
 }
 
