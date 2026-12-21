@@ -7,6 +7,15 @@ import {
 } from './strategy.js';
 
 const STORAGE_KEY = 'fundpilot.v1';
+
+/** 北京时区（UTC+8）日期键 YYYY-MM-DD（口径同 ui.js::cnDayKey；store 保持零依赖，就地实现） */
+function cnDayKeyLocal(ts = Date.now()) {
+  const base = Number(ts);
+  if (!Number.isFinite(base)) return '';
+  const d = new Date(base + (new Date(base).getTimezoneOffset() + 480) * 60000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
 export const VERSION = 7;
 
 export function uid() {
@@ -91,6 +100,8 @@ function sanitizeTrade(trade) {
     closed: Boolean(trade.closed),
     // 净值未更新前的暂存交易：true 时不参与持仓/收益计算，净值到达后结算转正
     pending: Boolean(trade.pending),
+    // 份额买入标记：true 时结算按「金额 = 份额 × 净值」（旧数据无此字段 = 按金额买入）
+    ...(type === 'BUY' && trade.buyByShares ? { buyByShares: true } : {}),
     createdAt: num(trade.createdAt) || Date.now()
   };
 }
@@ -310,6 +321,43 @@ export function save(state) {
   } catch (error) {
     console.error('保存本地数据失败', error);
     return false;
+  }
+}
+
+const MACRO_SNAPSHOT_KEY = 'fundpilot.macro.v1';
+
+/**
+ * 宏观快照：每日一份的「处理后展示数据」（指标现值/分位/降级标志等，
+ * 非原始网络响应，体积仅数 KB），用于宏观页每日刷新一次策略与降级兜底。
+ * 结构：{ day: 'YYYY-MM-DD'（北京时区）, savedAt: ms, data }
+ */
+export function loadMacroSnapshot() {
+  try {
+    const raw = localStorage.getItem(MACRO_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.day !== 'string' || !parsed.data || typeof parsed.data !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveMacroSnapshot(data) {
+  if (!data || typeof data !== 'object') return false;
+  try {
+    localStorage.setItem(MACRO_SNAPSHOT_KEY, JSON.stringify({ day: cnDayKeyLocal(), savedAt: Date.now(), data }));
+    return true;
+  } catch {
+    return false; // 配额不足时静默放弃，不影响主状态存储
+  }
+}
+
+export function clearMacroSnapshot() {
+  try {
+    localStorage.removeItem(MACRO_SNAPSHOT_KEY);
+  } catch {
+    // 忽略
   }
 }
 

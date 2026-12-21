@@ -51,6 +51,7 @@ import {
   simulateAdd,
   sparklineData,
   summarizeAttention,
+  topSectorMovers,
   validateStrategy
 } from '../js/strategy.js';
 import { VERSION, normalizeState, storageUsage } from '../js/store.js';
@@ -1391,6 +1392,33 @@ test('sparkline：首尾定色（涨 up / 跌 down / 平 flat）、脏数据过�
   assert.equal(many.points.split(' ').length, 60); // 尾部 60 点
 });
 
+// ===== 市场板块热力图 topSectorMovers =====
+
+test('topSectorMovers：涨跌各取前 N，涨降序/跌升序，零值与非法值排除', () => {
+  const rows = [
+    { code: 'BK1', name: '半导体', changePct: 4.2 },
+    { code: 'BK2', name: '白酒', changePct: 1.1 },
+    { code: 'BK3', name: '银行', changePct: -2.3 },
+    { code: 'BK4', name: '煤炭', changePct: -0.5 },
+    { code: 'BK5', name: '券商', changePct: 0 },
+    { code: 'BK6', name: '停牌板块', changePct: NaN }
+  ];
+  const { up, down } = topSectorMovers(rows);
+  assert.deepEqual(up.map((r) => r.name), ['半导体', '白酒'], '仅正涨幅，按涨幅降序');
+  assert.deepEqual(down.map((r) => r.name), ['银行', '煤炭'], '仅负涨幅，按跌幅升序（最跌在前）');
+  // 上限截断
+  const many = Array.from({ length: 30 }, (_, i) => ({ code: `BK${i}`, name: `板块${i}`, changePct: i - 15 + 0.5 }));
+  const top = topSectorMovers(many, 10);
+  assert.equal(top.up.length, 10);
+  assert.equal(top.down.length, 10);
+  assert.equal(top.up[0].changePct, 14.5);
+  assert.equal(top.down[0].changePct, -14.5);
+  // 空输入与全零
+  assert.deepEqual(topSectorMovers([]), { up: [], down: [] });
+  assert.deepEqual(topSectorMovers(null), { up: [], down: [] });
+  assert.deepEqual(topSectorMovers([{ name: '券商', changePct: 0 }]), { up: [], down: [] });
+});
+
 // ===== 海外识别与策略锁定（fundAssetKind / computeMacroAdvice） =====
 
 test('isOverseasFtype：海外/QDII → true；QDII 债基、空值、普通类型 → false', () => {
@@ -1665,6 +1693,27 @@ test('settlePendingTrades：BUY 暂存记录以当日净值结算份额', () => 
   // 持仓计算：结算前 pending 不参与；结算后参与
   close(computePosition(fund.trades).cost, 1000, 1e-9, '暂存买入不参与持仓成本');
   close(computePosition(trades).cost, 2200, 1e-9, '结算后计入持仓成本');
+});
+
+test('settlePendingTrades：按份额买入暂存记录以当日净值结算金额', () => {
+  const fund = {
+    navHistory: [{ date: '2026-11-25', nav: 1.5 }],
+    nav: 1.5,
+    navDate: '2026-11-25',
+    trades: [
+      buy('2026-11-20', 1.5, 1500),
+      // 份额买入：份额已知（500 份），金额待净值确认 → 与卖出暂存同构
+      { ...buy('2026-11-25', 0, 0), shares: 500, amount: 0, buyByShares: true, pending: true }
+    ]
+  };
+  const { trades, settledCount } = settlePendingTrades(fund);
+  assert.equal(settledCount, 1);
+  assert.equal(trades[1].pending, false);
+  close(trades[1].nav, 1.5, 1e-9, '结算净值');
+  close(trades[1].amount, 750, 1e-9, '结算金额 = 份额 × 当日净值');
+  close(trades[1].shares, 500, 1e-9, '份额保持不变');
+  close(computePosition(fund.trades).shares, 1000, 1e-9, '暂存份额买入不参与持仓');
+  close(computePosition(trades).shares, 1500, 1e-9, '结算后份额计入持仓');
 });
 
 test('settlePendingTrades：SELL 暂存记录以当日净值结算金额', () => {

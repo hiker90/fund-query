@@ -52,29 +52,7 @@ function assert(name, cond, detail = '') {
   assert('序列太短返回 null', computeEquityBond([{ date: 'a', close: 1 }], new Map([['a', 2]]), 10, 100) === null);
 }
 
-import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy, normalizeSectorRows } from '../js/macro.js';
-
-// ===== 板块行情行清洗（热力图数据源）=====
-
-{
-  const rows = normalizeSectorRows([
-    { f3: 1.77, f12: 'BK1356', f14: '集成电路制造', f104: 7, f105: 0, f128: '华虹宏力', f136: 4.84 },
-    { f3: '-0.53', f12: 'BK1272', f14: '旅游及景区', f104: '25', f105: '3', f128: '凯撒旅业', f136: '10.1' },
-    { f3: '--', f12: 'BK0001', f14: '停牌板块' }, // 涨跌幅非法 → 丢弃
-    { f3: 0.5, f12: 'BK0002', f14: '' }, // 名称缺失 → 丢弃
-    { f3: 0, f12: 'BK0003', f14: '平盘板块' }, // 领涨股缺失 → leader 空
-    null,
-    {}
-  ]);
-  assert('板块行：合法行数量', rows.length === 3);
-  assert(
-    '板块行：字段完整提取',
-    JSON.stringify(rows[0]) === JSON.stringify({ code: 'BK1356', name: '集成电路制造', changePct: 1.77, upCount: 7, downCount: 0, leader: '华虹宏力', leaderPct: 4.84 })
-  );
-  assert('板块行：字符串数值转换', JSON.stringify(rows[1]) === JSON.stringify({ code: 'BK1272', name: '旅游及景区', changePct: -0.53, upCount: 25, downCount: 3, leader: '凯撒旅业', leaderPct: 10.1 }));
-  assert('板块行：缺省兜底', JSON.stringify(rows[2]) === JSON.stringify({ code: 'BK0003', name: '平盘板块', changePct: 0, upCount: 0, downCount: 0, leader: '', leaderPct: null }));
-  assert('板块行：空输入返回空数组', JSON.stringify(normalizeSectorRows([])) === '[]' && JSON.stringify(normalizeSectorRows(null)) === '[]');
-}
+import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy } from '../js/macro.js';
 
 // computeSpreadBp 期限利差
 {

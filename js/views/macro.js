@@ -1,84 +1,7 @@
 /**
- * 宏观观察页：资产方向速览 + 板块热力图 + 七张宏观指标卡（含 verdict 一句话方向）+ 降级提示。
+ * 宏观观察页：资产方向速览 + 七张宏观指标卡（含 verdict 一句话方向）+ 降级提示。
  */
-import { esc, fmtPct } from '../ui.js';
-
-// —— 板块热力图（极值聚焦默认各取前 N，展开全部为模块态）——
-export const SECTOR_EXTREME_COUNT = 20;
-
-/** 涨跌幅 → 色阶档位（1–5，对称；±0.5/±1/±2/±3/±5 为分档边界） */
-export function sectorHeatLevel(pct) {
-  const abs = Math.abs(Number(pct) || 0);
-  return abs >= 5 ? 5 : abs >= 3 ? 4 : abs >= 2 ? 3 : abs >= 1 ? 2 : 1;
-}
-
-function sectorCellHtml(sector) {
-  const dir = sector.changePct >= 0 ? 'up' : 'down';
-  return `
-    <button class="hm-cell hm-${dir}-${sectorHeatLevel(sector.changePct)}" type="button"
-      data-action="open-sector" data-code="${esc(sector.code)}" aria-label="${esc(sector.name)} ${sector.changePct.toFixed(2)}%">
-      <b>${esc(sector.name)}</b>
-      <span class="num">${sector.changePct > 0 ? '+' : ''}${sector.changePct.toFixed(2)}%</span>
-    </button>`;
-}
-
-export function sectorHeatmapCard(sectors, { expanded = false, refreshing = false } = {}) {
-  const head = `
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">板块热力图</h2>
-          <p class="card-sub">当日行业板块涨跌 · 红涨绿跌 · 点按看板块详情</p>
-        </div>
-        <button class="icon-btn${refreshing ? ' is-busy' : ''}" type="button" data-action="macro-refresh"
-          ${refreshing ? 'disabled' : ''} aria-label="刷新板块数据">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M20 12a8 8 0 1 1-2.34-5.66"/>
-            <path d="M20 4v5h-5"/>
-          </svg>
-        </button>
-      </div>`;
-  if (!sectors || sectors.length === 0) {
-    return `
-      ${head}
-      <p class="muted">${refreshing ? '板块数据加载中…' : '板块数据暂不可用，稍后自动重试。'}</p>
-    </section>`;
-  }
-  const sorted = [...sectors].sort((a, b) => b.changePct - a.changePct);
-  const n = SECTOR_EXTREME_COUNT;
-  const shown = expanded ? sorted : [...sorted.slice(0, n), ...sorted.slice(-n)];
-  const upTotal = sectors.reduce((sum, s) => sum + (s.upCount || 0), 0);
-  const downTotal = sectors.reduce((sum, s) => sum + (s.downCount || 0), 0);
-  return `
-    ${head}
-    <p class="card-sub num">全市场宽度：上涨 ${upTotal} 家 · 下跌 ${downTotal} 家（共 ${sectors.length} 个板块）</p>
-    <div class="hm-grid">${shown.map(sectorCellHtml).join('')}</div>
-    ${
-      expanded
-        ? ''
-        : `<button class="btn ghost block" type="button" data-action="toggle-sector-expand">展开全部 ${sectors.length} 个板块</button>`
-    }
-    </section>`;
-}
-
-/** 板块详情 sheet：涨跌、宽度、领涨股 */
-export function sectorSheet(sector) {
-  const pct = sector.changePct;
-  return {
-    title: sector.name,
-    subtitle: `板块 ${sector.code} · 当日行情`,
-    body: `
-      <div class="sip-summary">
-        <div><span>板块涨跌</span><b class="num ${pct >= 0 ? 'up' : 'down'}">${pct > 0 ? '+' : ''}${pct.toFixed(2)}%</b></div>
-        <div><span>上涨 / 下跌家数</span><b class="num">${sector.upCount} / ${sector.downCount}</b></div>
-        ${sector.leader ? `<div><span>领涨股</span><b>${esc(sector.leader)} <small class="num t-up">+${
-          sector.leaderPct != null ? sector.leaderPct.toFixed(2) : '—'
-        }%</small></b></div>` : ''}
-      </div>
-      <p class="hint">板块行情来自东方财富行业板块（实时），收盘后停留在当日收盘数据。</p>`,
-    tall: false
-  };
-}
+import { cnDayKey, esc, fmtPct } from '../ui.js';
 
 function macroMetricRow(label, valueText, changeText, toneCls) {
   const changeHtml = changeText
@@ -183,7 +106,7 @@ export function computeQuickDirections(data) {
   return dirs;
 }
 
-export function macroPage(data, { refreshing = false, sectors = null, sectorsRefreshing = false, sectorExpanded = false } = {}) {
+export function macroPage(data, { refreshing = false } = {}) {
   if (!data) {
     return `
     ${macroPageHead(refreshing)}
@@ -377,6 +300,8 @@ export function macroPage(data, { refreshing = false, sectors = null, sectorsRef
     hour: '2-digit',
     minute: '2-digit'
   });
+  // 快照非当日（自动刷新失败时的降级兜底）→ 明确标注数据日期并提示手动刷新
+  const staleHint = cnDayKey(data.updatedAt) === cnDayKey() ? '' : '（非今日数据，点右上角刷新更新）';
 
   // 降级提示：数据源兜底生效时明确告知口径
   const degradedNotes = [];
@@ -393,7 +318,6 @@ export function macroPage(data, { refreshing = false, sectors = null, sectorsRef
     ${macroPageHead(refreshing)}
     <main class="page">
       ${quickDirCard}
-      ${sectorHeatmapCard(sectors, { expanded: sectorExpanded, refreshing: sectorsRefreshing })}
       ${cardEb}
       ${cardReal}
       ${cardUsSpread}
@@ -402,6 +326,6 @@ export function macroPage(data, { refreshing = false, sectors = null, sectorsRef
       ${cardGold}
       ${cardOil}
       ${degradedHtml}
-      <p class="footnote">数据来源：东方财富公开接口 · 更新于 ${esc(updated)} · 仅供参考，不构成投资建议。</p>
+      <p class="footnote">数据来源：东方财富公开接口 · 数据日期 ${esc(updated)}${staleHint} · 每日自动刷新一次，其余需手动刷新 · 仅供参考，不构成投资建议。</p>
     </main>`;
 }

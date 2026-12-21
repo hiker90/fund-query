@@ -8,6 +8,7 @@ export * from './views/holdings.js';
 export * from './views/trades.js';
 export * from './views/detail.js';
 export * from './views/macro.js';
+export * from './views/market.js';
 export * from './views/strategy.js';
 export * from './views/allocation.js';
 export * from './views/data.js';

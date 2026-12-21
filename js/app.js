@@ -25,12 +25,14 @@ import {
   settlePendingTrades,
   simulateAdd,
   todayISO as strategyTodayISO,
+  topSectorMovers,
   validateStrategy
 } from './strategy.js';
 import { fetchQuotes, fetchFundBasicInfo, fetchNavHistory, isFundCode } from './quote.js';
-import { fetchMacroData, fetchKlineClose, fetchProxyQuotes, fetchProxySuggestions, fetchSectorQuotes } from './macro.js';
+import { fetchMacroData, fetchKlineClose, fetchProxyQuotes, fetchProxySuggestions, fetchSectorBoard } from './macro.js';
 import * as views from './views.js';
 import {
+  cnDayKey,
   confirmDialog,
   downloadText,
   hideSheet,
@@ -43,8 +45,16 @@ let state = store.load();
 let refreshing = false;
 let currentFundId = null;
 let lastRouteKey = '';
-let macroData = null;
+// 宏观数据：启动即恢复当日快照（配置页/详情页方向徽章也依赖），非当日则后台自动刷新一次
+const macroSnapshot = store.loadMacroSnapshot();
+let macroData = macroSnapshot && macroSnapshot.data ? macroSnapshot.data : null;
 let macroLoading = false;
+// 市场板块热力图：{ rows, total } + 拉取时间（内存缓存 60 秒，不落库）
+let marketBoard = null;
+let marketUpdatedAt = 0;
+let marketLoading = false;
+let marketError = '';
+const MARKET_TTL = 60 * 1000;
 const expandedAllocCats = new Set();
 const expandedAssetClasses = new Set();
 /** 持仓页复合筛选：空 Set 表示该维度不过滤（v7 起移除策略维度） */
@@ -369,13 +379,17 @@ setInterval(() => {
   if (parseRoute().name === 'holdings' && isTradingTime()) loadProxyQuotes({ force: true }).catch(() => {});
 }, 60 * 1000);
 
-async function loadMacro({ force = false } = {}) {  if (macroLoading) return;
+async function loadMacro({ force = false } = {}) {
+  if (macroLoading) return;
+  // 非强制：当日快照直接复用，不发起请求（宏观页每日仅自动刷新一次，其余靠手动）
+  if (!force && macroData && cnDayKey(macroData.updatedAt) === cnDayKey()) return;
   macroLoading = true;
   const name = parseRoute().name;
-  if (name === 'macro') render();
   try {
+    if (name === 'macro') render();
     const data = await fetchMacroData({ force });
     macroData = data;
+    store.saveMacroSnapshot(data); // 落库次日复用，失败静默（下次启动重取）
     // macro/holdings/detail 三路由都消费宏观数据（持仓/详情页用于宏观方向徽章）
     const after = parseRoute().name;
     if (name === after && ['macro', 'holdings', 'detail'].includes(after)) render();
@@ -386,28 +400,22 @@ async function loadMacro({ force = false } = {}) {  if (macroLoading) return;
 
 const app = document.getElementById('app');
 
-// ===== 板块热力图（宏观页）：内存缓存 5 分钟在 macro.js::sectorCache，展开态为模块态不持久化 =====
-let sectorQuotes = null;
-let sectorLoading = false;
-let sectorExpanded = false;
-
-async function loadSectorQuotes({ force = false } = {}) {
-  if (sectorLoading) return;
-  sectorLoading = true;
-  if (parseRoute().name === 'macro' && sectorQuotes) render();
+/** 市场板块行情：60 秒内存缓存；force 强制刷新（右上角按钮） */
+async function loadMarket({ force = false } = {}) {
+  if (marketLoading) return;
+  if (!force && marketBoard && Date.now() - marketUpdatedAt < MARKET_TTL) return;
+  marketLoading = true;
+  if (parseRoute().name === 'market') render();
   try {
-    sectorQuotes = await fetchSectorQuotes({ force });
-  } catch {
-    // 拉取失败静默：保留上次成功数据（模块态），下个刷新周期重试
+    marketBoard = await fetchSectorBoard();
+    marketUpdatedAt = Date.now();
+    marketError = marketBoard.rows.length ? '' : '板块行情暂无数据';
+  } catch (error) {
+    marketError = error && error.message ? error.message : '板块行情加载失败';
+  } finally {
+    marketLoading = false;
+    if (parseRoute().name === 'market') render();
   }
-  sectorLoading = false;
-  if (parseRoute().name === 'macro') render();
-}
-
-function openSector(code) {
-  const sector = (sectorQuotes || []).find((s) => s.code === code);
-  if (!sector) return;
-  showSheet(views.sectorSheet(sector));
 }
 
 function parseRoute() {
@@ -418,6 +426,7 @@ function parseRoute() {
   if (hash === '/strategy') return { name: 'strategy' };
   if (hash === '/allocation') return { name: 'allocation' };
   if (hash === '/data') return { name: 'data' };
+  if (hash === '/market') return { name: 'market' };
   if (hash === '/macro') return { name: 'macro' };
   return { name: 'macro' };
 }
@@ -439,7 +448,7 @@ function updateTabs(route) {
     const tab = link.dataset.tab;
     const active =
       tab === route.name ||
-      (tab === 'holdings' && (route.name === 'detail' || route.name === 'trades'));
+      (tab === 'holdings' && (route.name === 'detail' || route.name === 'trades' || route.name === 'market'));
     link.classList.toggle('is-active', active);
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -479,20 +488,23 @@ function render() {
   } else if (route.name === 'data') {
     currentFundId = null;
     app.innerHTML = views.dataPage(state, store.storageUsage(state));
+  } else if (route.name === 'market') {
+    currentFundId = null;
+    const movers = topSectorMovers(marketBoard ? marketBoard.rows : []);
+    app.innerHTML = views.marketPage(
+      { ...movers, total: marketBoard ? marketBoard.total : 0 },
+      { loading: marketLoading, updatedAt: marketUpdatedAt, error: marketError }
+    );
+    if (!marketBoard && !marketLoading) loadMarket().catch(() => {});
   } else if (route.name === 'macro') {
     currentFundId = null;
-    app.innerHTML = views.macroPage(macroData, {
-      refreshing: macroLoading,
-      sectors: sectorQuotes,
-      sectorsRefreshing: sectorLoading,
-      sectorExpanded
-    });
-    if (!macroData && !macroLoading) {
+    app.innerHTML = views.macroPage(macroData, { refreshing: macroLoading });
+    // 无数据或快照非当日（如启动自动刷新失败）时进入宏观页补拉一次
+    if ((!macroData || cnDayKey(macroData.updatedAt) !== cnDayKey()) && !macroLoading) {
       loadMacro().catch((error) => {
         toast(`宏观数据加载失败：${error.message}`, 'error');
       });
     }
-    loadSectorQuotes().catch(() => {});
   } else {
     currentFundId = null;
     app.innerHTML = views.holdingsPage(state, buildMetricsMap(), {
@@ -1249,7 +1261,8 @@ function openEditTrade(fundId, tradeId) {
       date: trade.date,
       fee: trade.fee,
       amount: trade.type === 'BUY' ? trade.amount : '',
-      shares: trade.type === 'SELL' ? trade.shares : '',
+      shares: trade.shares,
+      buyByShares: trade.type === 'BUY' ? !!trade.buyByShares : false,
       note: trade.note,
       tierIndex: Number.isInteger(trade.tierIndex) ? trade.tierIndex : undefined,
       nav: trade.nav,
@@ -1557,15 +1570,28 @@ function handleTrade(form) {
 
   let amount = 0;
   let shares = 0;
+  let buyByShares = false;
 
   if (type === 'BUY') {
-    amount = num(form.elements.amount.value);
-    if (amount <= 0) {
-      toast('请填写有效的买入金额', 'error');
-      return;
+    // 买入计价方式：按金额（份额 = 金额 ÷ 净值）或按份额（金额 = 份额 × 净值）
+    buyByShares = form.elements.buyMode?.value === 'SHARES';
+    if (buyByShares) {
+      shares = num(form.elements.buyShares.value);
+      if (shares <= 0) {
+        toast('请填写有效的买入份额', 'error');
+        return;
+      }
+      // 暂存：金额待净值更新后按当日净值计算（份额买入份额已知，逻辑同卖出）
+      amount = pending ? 0 : shares * nav;
+    } else {
+      amount = num(form.elements.amount.value);
+      if (amount <= 0) {
+        toast('请填写有效的买入金额', 'error');
+        return;
+      }
+      // 暂存：份额待净值更新后按当日净值计算
+      shares = pending ? 0 : amount / nav;
     }
-    // 暂存：份额待净值更新后按当日净值计算
-    shares = pending ? 0 : amount / nav;
   } else {
     shares = num(form.elements.shares.value);
     if (shares <= 0) {
@@ -1602,6 +1628,8 @@ function handleTrade(form) {
     trade.fee = fee;
     trade.note = note;
     trade.pending = pending;
+    if (type === 'BUY') trade.buyByShares = buyByShares; // 份额买入标记（编辑可还原计价方式）
+    else delete trade.buyByShares;
     if (!Number.isInteger(trade.tierIndex) && form.elements.source) trade.source = source;
 
     persist();
@@ -1626,6 +1654,8 @@ function handleTrade(form) {
     pending,
     createdAt: Date.now()
   };
+  // 仅份额买入记录该标记，按金额买入保持原结构（旧数据无此字段，语义等价于 false）
+  if (type === 'BUY' && buyByShares) trade.buyByShares = true;
 
   fund.trades.push(trade);
 
@@ -1887,7 +1917,7 @@ document.addEventListener('click', (event) => {
       // hash 路由不依赖浏览器历史（iOS Safari history.length 恒 ≥ 2，back 可能跳出应用）：
       // 二级页（详情/交易明细）固定回持仓页，其余回宏观首页
       const from = parseRoute().name;
-      location.hash = from === 'detail' || from === 'trades' ? '#/holdings' : '#/macro';
+      location.hash = from === 'detail' || from === 'trades' || from === 'market' ? '#/holdings' : '#/macro';
       break;
     }
     case 'add-fund':
@@ -1915,14 +1945,6 @@ document.addEventListener('click', (event) => {
         .finally(() => {
           if (parseRoute().name === 'macro') render();
         });
-      loadSectorQuotes({ force: true }).catch(() => {});
-      break;
-    case 'toggle-sector-expand':
-      sectorExpanded = !sectorExpanded;
-      render();
-      break;
-    case 'open-sector':
-      openSector(target.dataset.code);
       break;
     case 'alloc-tab':
       // 配置页标签切换（三资产 / 自定义分类），UI 临时状态不持久化
@@ -2144,6 +2166,12 @@ document.addEventListener('click', (event) => {
       break;
     case 'edit-trade':
       openEditTrade(target.dataset.fund, target.dataset.trade);
+      break;
+    case 'open-market':
+      location.hash = '#/market';
+      break;
+    case 'market-refresh':
+      loadMarket({ force: true }).catch(() => {});
       break;
     case 'open-trades':
       location.hash = '#/trades';
@@ -2412,6 +2440,17 @@ document.addEventListener('change', (event) => {
       panel.hidden = panel.dataset.sipPanel !== freq;
     });
   }
+
+  // 交易 sheet 买入计价方式切换（按金额 / 按份额）→ 显示对应输入框
+  const buyModeToggle = event.target.closest('[data-toggle="buy-mode"]');
+  if (buyModeToggle) {
+    const form = document.querySelector('form[data-form="add-trade"]');
+    if (!form) return;
+    const mode = form.elements.buyMode.value === 'SHARES' ? 'SHARES' : 'AMOUNT';
+    form.querySelectorAll('[data-buy-input]').forEach((panel) => {
+      panel.hidden = panel.dataset.buyInput !== mode;
+    });
+  }
 });
 
 function updateTradeNavHint() {
@@ -2564,3 +2603,9 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
 }
 
 render();
+
+// 每日首次启动后台自动刷新宏观快照（旧快照仍先展示，不阻塞首屏）
+// 必须放在初始 render 之后：loadMacro 内部会调用 render，依赖 app 容器已初始化
+if (!macroData || cnDayKey(macroData.updatedAt) !== cnDayKey()) {
+  loadMacro().catch(() => {});
+}

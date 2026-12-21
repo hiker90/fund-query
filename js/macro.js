@@ -117,13 +117,77 @@ async function fetchJsonFallback(hosts, path, params) {
   }
   for (const host of hosts) {
     try {
-      // cb 参数由 fetchJsonp 内部统一追加，此处重复添加会导致服务端取到字面量回调名而超时
-      return await fetchJsonp(buildUrl(host, path, params));
+      return await fetchJsonp(buildUrl(host, path, params, { cb: 'cbMacro' }));
     } catch (error) {
       lastError = error;
     }
   }
   throw lastError || new Error('全部数据源不可用');
+}
+
+// 东财行业板块（细分行业）：fs=m:90 t:2（+ 为东财分隔符，须原样发送，不能被
+// URLSearchParams 编码成 %2B），故此类请求不走 buildUrl，直接拼固定 path。
+// pz 服务端上限 100（total 远超 100），单页只能覆盖涨或跌一端，故两端各取一页。
+const SECTOR_PATH_TPL =
+  '/api/qt/clist/get?pn=1&pz=100&po=%PO%&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:2&fields=f2,f3,f12,f14';
+
+function parseSectorRows(payload) {
+  const diff = (payload && payload.data && payload.data.diff) || [];
+  const rows = [];
+  for (const row of diff) {
+    if (!row || !row.f12) continue;
+    const name = String(row.f14 || '').trim();
+    const changePct = Number(row.f3);
+    // 停牌/异常板块的 f3 为 '-' → Number 后 NaN，直接跳过
+    if (!name || !Number.isFinite(changePct)) continue;
+    rows.push({ code: String(row.f12), name, changePct });
+  }
+  return rows;
+}
+
+/** 取板块一页（po=1 涨幅降序 / po=0 跌幅升序），镜像域名 → JSONP 兜底 */
+async function fetchSectorPage(po) {
+  const path = SECTOR_PATH_TPL.replace('%PO%', String(po));
+  let lastError = null;
+  for (const host of QUOTE_HOSTS) {
+    try {
+      return await fetchJson(`${host}${path}`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  for (const host of QUOTE_HOSTS) {
+    try {
+      return await fetchJsonp(`${host}${path}`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('板块行情全部数据源不可用');
+}
+
+/**
+ * 当日行业板块涨跌：涨/跌两端各取一页（各 100 条）合并去重，
+ * 保证领涨与领跌 TOP10 都准确，供「市场热力图」使用。
+ * @returns {Promise<{rows: Array<{code,name,changePct}>, total: number}>}
+ */
+export async function fetchSectorBoard() {
+  const [top, bottom] = await Promise.allSettled([fetchSectorPage(1), fetchSectorPage(0)]);
+  const ok = [top, bottom].filter((item) => item.status === 'fulfilled');
+  if (!ok.length) {
+    throw (top.status === 'rejected' && top.reason) || new Error('板块行情全部数据源不可用');
+  }
+  const seen = new Set();
+  const rows = [];
+  for (const item of ok) {
+    for (const row of parseSectorRows(item.value)) {
+      if (seen.has(row.code)) continue; // 两端页在板块总数较小时会重叠
+      seen.add(row.code);
+      rows.push(row);
+    }
+  }
+  const total = Number(top.status === 'fulfilled' && top.value && top.value.data && top.value.data.total) || rows.length;
+  return { rows, total };
 }
 
 /** 批量行情：一次请求取全部宏观标的（价格 + 日涨跌幅） */
@@ -656,80 +720,4 @@ export async function fetchMacroData({ force = false, history = true } = {}) {
 export function clearMacroCache() {
   cache = null;
   economyCache = null;
-}
-
-// ===== 板块行情（行业板块当日涨跌，宏观页热力图数据源）=====
-
-const SECTOR_CACHE_TTL_MS = 5 * 60 * 1000;
-let sectorCache = null; // { sectors, at }
-
-/**
- * 板块行情原始行清洗（纯函数，供单测）。
- * f3 涨跌幅 / f12 板块代码 / f14 板块名称 / f104 上涨家数 / f105 下跌家数 / f128 领涨股 / f136 领涨股涨跌幅
- */
-export function normalizeSectorRows(diff) {
-  const out = [];
-  for (const row of Array.isArray(diff) ? diff : []) {
-    if (!row || !row.f12 || !row.f14) continue;
-    const changePct = Number(row.f3);
-    if (!Number.isFinite(changePct)) continue;
-    const leaderPct = Number(row.f136);
-    out.push({
-      code: String(row.f12),
-      name: String(row.f14).trim(),
-      changePct,
-      upCount: Number.isFinite(Number(row.f104)) ? Number(row.f104) : 0,
-      downCount: Number.isFinite(Number(row.f105)) ? Number(row.f105) : 0,
-      leader: String(row.f128 || '').trim(),
-      leaderPct: Number.isFinite(leaderPct) ? leaderPct : null
-    });
-  }
-  return out;
-}
-
-/**
- * 行业板块当日涨跌全量拉取（push2 clist，每页 100 条按 total 翻页，最多 6 页兜底）。
- * 接口按 fid=f3 降序返回，单页失败重试一次后容忍跳过（保留已取页即可覆盖热力图极值）；
- * 内存缓存 5 分钟（与宏观数据纪律一致），一页都没取到才向上抛错。
- * @returns {Promise<Array<{code,name,changePct,upCount,downCount,leader,leaderPct}>>}
- */
-export async function fetchSectorQuotes({ force = false } = {}) {
-  if (!force && sectorCache && Date.now() - sectorCache.at < SECTOR_CACHE_TTL_MS) {
-    return sectorCache.sectors;
-  }
-  const rows = [];
-  let total = Infinity;
-  for (let pn = 1; pn <= 6 && rows.length < total; pn++) {
-    let page = null;
-    for (let attempt = 0; attempt < 2 && !page; attempt++) {
-      try {
-        const payload = await fetchJsonFallback(QUOTE_HOSTS, '/api/qt/clist/get', {
-          pn: String(pn),
-          pz: '100',
-          po: '1',
-          np: '1',
-          fltt: '2',
-          invt: '2',
-          fid: 'f3',
-          fs: 'm:90+t:2',
-          fields: 'f3,f12,f14,f104,f105,f128,f136'
-        });
-        const data = payload && payload.data;
-        total = Number(data && data.total) || 0;
-        page = normalizeSectorRows(data && data.diff);
-      } catch {
-        // 单页失败静默重试/跳过
-      }
-    }
-    if (!page || page.length === 0) {
-      if (pn === 1) throw new Error('板块行情不可用');
-      break; // 后续页失败：保留已取数据（接口按涨跌幅降序，已含极值）
-    }
-    rows.push(...page);
-  }
-  const seen = new Set();
-  const sectors = rows.filter((s) => (seen.has(s.code) ? false : seen.add(s.code)));
-  if (sectors.length === 0) throw new Error('板块行情为空');
-  sectorCache = { sectors, at: Date.now() };
-  return sectors;
 }

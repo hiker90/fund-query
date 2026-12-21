@@ -1774,6 +1774,75 @@ a {
   margin-top: 14px;
 }
 
+/* ---------- 市场板块热力图 ---------- */
+
+.heat-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+/* 色块：文字用涨跌色，底色由伪元素按档位叠加深浅（颜色全部走 CSS 变量） */
+.heat-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 52px;
+  padding: 8px 2px;
+  border-radius: 10px;
+  overflow: hidden;
+  text-align: center;
+}
+
+.heat-cell::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: currentColor;
+  opacity: 0.1;
+}
+
+.heat-cell.up {
+  color: var(--up);
+}
+
+.heat-cell.down {
+  color: var(--down);
+}
+
+.heat-cell.l1::before {
+  opacity: 0.1;
+}
+
+.heat-cell.l2::before {
+  opacity: 0.18;
+}
+
+.heat-cell.l3::before {
+  opacity: 0.28;
+}
+
+.heat-cell.l4::before {
+  opacity: 0.4;
+}
+
+.heat-name {
+  position: relative;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  word-break: break-all;
+}
+
+.heat-pct {
+  position: relative;
+  font-size: 11px;
+  font-weight: 700;
+}
+
 /* ---------- form ---------- */
 
 .form {
@@ -3235,61 +3304,6 @@ a {
   flex-shrink: 0;
   font-size: 13px;
   font-weight: 700;
-}
-
-/* 板块热力图（宏观页）：色阶用 color-mix 在 --up/--down 上分级透明度，禁止硬编码颜色 */
-.hm-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 4px;
-}
-
-.hm-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  align-items: center;
-  justify-content: center;
-  padding: 7px 3px;
-  border: none;
-  border-radius: 8px;
-  cursor: pointer;
-  font-family: inherit;
-  min-width: 0;
-}
-
-.hm-cell b {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--text);
-}
-
-.hm-cell span {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.hm-up-1 { background: color-mix(in srgb, var(--up) 12%, transparent); }
-.hm-up-2 { background: color-mix(in srgb, var(--up) 24%, transparent); }
-.hm-up-3 { background: color-mix(in srgb, var(--up) 40%, transparent); }
-.hm-up-4 { background: color-mix(in srgb, var(--up) 60%, transparent); }
-.hm-up-5 { background: color-mix(in srgb, var(--up) 85%, transparent); }
-
-.hm-down-1 { background: color-mix(in srgb, var(--down) 12%, transparent); }
-.hm-down-2 { background: color-mix(in srgb, var(--down) 24%, transparent); }
-.hm-down-3 { background: color-mix(in srgb, var(--down) 40%, transparent); }
-.hm-down-4 { background: color-mix(in srgb, var(--down) 60%, transparent); }
-.hm-down-5 { background: color-mix(in srgb, var(--down) 85%, transparent); }
-
-.hm-up-4 b, .hm-up-5 b, .hm-down-4 b, .hm-down-5 b,
-.hm-up-4 span, .hm-up-5 span, .hm-down-4 span, .hm-down-5 span {
-  color: var(--bg);
 }
 
 /* 三资产再平衡（配置页，行样式复用自定义分类 alloc-row 体系） */

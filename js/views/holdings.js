@@ -388,6 +388,14 @@ export function holdingsPage(state, metricsMap, { refreshing = false, filterStat
           <p class="eyebrow">FundPilot</p>
           <h1>持仓监控</h1>
         </div>
+        <button class="icon-btn" type="button" data-action="open-market" aria-label="市场板块热力图" title="市场板块">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
+        </button>
         <button class="icon-btn" type="button" data-action="open-trades" aria-label="交易明细" title="交易明细">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 20h18"/>

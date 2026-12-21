@@ -107,6 +107,10 @@ export function tradeSheetBody(fund, metrics, preset = {}) {
   }
 
   const submitText = editId ? '保存修改' : isSell ? '登记卖出' : '登记买入';
+  // 买入计价方式：按金额（份额 = 金额 ÷ 净值）或按份额（金额 = 份额 × 净值）。
+  // 编辑已存在的份额买入记录时按原模式回填（trade.buyByShares）
+  const isShareBuy = !isSell && (preset.buyByShares === true || (preset.buyByShares !== false && !(num(preset.amount) > 0) && num(preset.shares) > 0));
+  const buyMode = isShareBuy ? 'SHARES' : 'AMOUNT';
 
   return `
     <form class="form" data-form="add-trade" data-fund="${esc(fund.id)}"${
@@ -142,7 +146,16 @@ export function tradeSheetBody(fund, metrics, preset = {}) {
       <p class="hint-line" id="trade-nav-hint">${navHint}</p>
 
       <div data-trade-panel="BUY" ${isSell ? 'hidden' : ''}>
-        ${field({ label: '买入金额（元）', name: 'amount', value: preset.amount || '', placeholder: '0.00', hint: '份额 = 金额 ÷ 当日净值' })}
+        <div class="segmented" data-buy-mode>
+          <label><input type="radio" name="buyMode" value="AMOUNT" ${buyMode === 'AMOUNT' ? 'checked' : ''} data-toggle="buy-mode"><span>按金额</span></label>
+          <label><input type="radio" name="buyMode" value="SHARES" ${buyMode === 'SHARES' ? 'checked' : ''} data-toggle="buy-mode"><span>按份额</span></label>
+        </div>
+        <div data-buy-input="AMOUNT" ${buyMode === 'SHARES' ? 'hidden' : ''}>
+          ${field({ label: '买入金额（元）', name: 'amount', value: preset.amount || '', placeholder: '0.00', hint: '份额 = 金额 ÷ 当日净值' })}
+        </div>
+        <div data-buy-input="SHARES" ${buyMode === 'AMOUNT' ? 'hidden' : ''}>
+          ${field({ label: '买入份额（份）', name: 'buyShares', value: isShareBuy ? preset.shares || '' : '', placeholder: '0.000', hint: '买入金额 = 份额 × 当日净值（当日收盘后净值，未公布则暂存待确认）' })}
+        </div>
       </div>
       <div data-trade-panel="SELL" ${isSell ? '' : 'hidden'}>
         ${field({ label: '卖出份额（份）', name: 'shares', value: preset.shares || '', placeholder: '0.000', hint: '卖出金额 = 份额 × 当日净值' })}

@@ -101,10 +101,13 @@ export function tradesPage(state, metricsMap) {
         : trade.source === 'SIP'
           ? '定投买入'
           : '买入 · 底仓';
-    // 暂存记录：净值未定 → BUY 显示金额、份额待确认；SELL 显示份额、金额待确认
+    // 暂存记录：净值未定 → 已知的一侧正常展示，未知的一侧显示待确认
+    // （按金额买入：金额已知/份额待确认；按份额买入与卖出：份额已知/金额待确认）
     const navText = trade.pending ? '净值待确认' : `净值 ${fmtNav(trade.nav)}`;
-    const amountText = trade.pending && isSell ? '—' : `${isSell ? '-' : '+'}${fmtMoney(trade.amount)}`;
-    const sharesText = trade.pending && !isSell ? '待确认' : `${fmtShares(trade.shares)} 份`;
+    const amountKnown = !trade.pending || num(trade.amount) > 0;
+    const sharesKnown = !trade.pending || num(trade.shares) > 0;
+    const amountText = amountKnown ? `${isSell ? '-' : '+'}${fmtMoney(trade.amount)}` : '—';
+    const sharesText = sharesKnown ? `${fmtShares(trade.shares)} 份` : '待确认';
     return `${monthHeader}
       <li class="trade-item" role="button" tabindex="0" data-action="open-fund" data-id="${esc(fund.id)}">
         <div class="trade-left">

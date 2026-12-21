@@ -224,8 +224,8 @@ export function resolveTradeNav(fund, dateStr) {
  * 结算暂存交易（净值更新后调用）：
  * 对每笔 pending 交易，取 navHistory 中首个 date ≥ 交易日 的净值
  * （当日净值已出 → 当日净值；周末/节假日交易 → 下一交易日净值确认）。
- * BUY：shares = amount ÷ 净值；SELL：amount = shares × 净值。
- * 无可用净值的 pending 交易保持暂存。
+ * BUY（按金额）：shares = amount ÷ 净值；BUY（按份额）：amount = shares × 净值；
+ * SELL：amount = shares × 净值。无可用净值的 pending 交易保持暂存。
  * 纯函数：返回 { trades, settledCount }，不修改入参。
  */
 export function settlePendingTrades(fund) {
@@ -243,6 +243,9 @@ export function settlePendingTrades(fund) {
     settledCount += 1;
     const settled = { ...trade, nav, pending: false };
     if (trade.type === 'SELL') {
+      settled.amount = num(trade.shares) * nav;
+    } else if (trade.buyByShares || !(num(trade.amount) > 0)) {
+      // 按份额买入：份额已知，金额 = 份额 × 当日净值
       settled.amount = num(trade.shares) * nav;
     } else {
       settled.shares = num(trade.amount) / nav;
@@ -1630,6 +1633,26 @@ export function resolveWatchBaseNav(fund, dateStr) {
 
 /** 持仓区间收益预置：key → 往回天数（自选日期不走此表） */
 export const PERIOD_PRESETS = Object.freeze({ W1: 7, M1: 30, M3: 90 });
+
+/**
+ * 板块当日涨跌各取前 N（纯函数，市场热力图用）：
+ * 输入 = [{ code, name, changePct }]（东财二级行业板块），
+ * 输出 = { up: 涨幅降序前 N（仅 >0）, down: 跌幅升序前 N（仅 <0） }。
+ * 非有限涨跌幅（停牌等）跳过；空输入返回两个空数组（页面显示空态）。
+ */
+export function topSectorMovers(rows, limit = 10) {
+  const list = (Array.isArray(rows) ? rows : []).filter((row) => row && Number.isFinite(row.changePct));
+  if (!list.length) return { up: [], down: [] };
+  const up = list
+    .filter((row) => row.changePct > 0)
+    .sort((a, b) => b.changePct - a.changePct)
+    .slice(0, limit);
+  const down = list
+    .filter((row) => row.changePct < 0)
+    .sort((a, b) => a.changePct - b.changePct)
+    .slice(0, limit);
+  return { up, down };
+}
 
 /**
  * 区间起始日解析（纯函数）：

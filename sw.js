@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fundpilot-v1.16.2';
+const CACHE_NAME = 'fundpilot-v1.16.3';
 const ASSETS = [
   './',
   './index.html',
@@ -14,6 +14,7 @@ const ASSETS = [
   './js/views/trades.js',
   './js/views/detail.js',
   './js/views/macro.js',
+  './js/views/market.js',
   './js/views/strategy.js',
   './js/views/allocation.js',
   './js/views/data.js',

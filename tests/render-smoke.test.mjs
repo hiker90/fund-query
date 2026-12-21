@@ -38,8 +38,18 @@ globalThis.document = {
 };
 globalThis.window = { addEventListener() {} };
 
-const { computeFundMetrics } = await import('../js/strategy.js');
+const { computeFundMetrics, topSectorMovers } = await import('../js/strategy.js');
+const { cnDayKey } = await import('../js/ui.js');
 const views = await import('../js/views.js');
+
+check('cnDayKey：固定北京时区（UTC+8）日期键，与设备时区无关', () => {
+  // 北京时间 2026-12-21 08:00（UTC 00:00）与 23:30（UTC 15:30）均为同一天
+  assert.equal(cnDayKey(Date.UTC(2025, 11, 20, 16, 0) + 365 * 86400000), '2026-12-21');
+  assert.equal(cnDayKey(new Date('2026-12-21T23:30:00+08:00').getTime()), '2026-12-21');
+  // 北京时间 2026-12-22 07:00 = UTC 2026-12-21 23:00 → 北京侧已是 22 日
+  assert.equal(cnDayKey(new Date('2026-12-21T23:00:00Z').getTime()), '2026-12-22');
+  assert.equal(cnDayKey('bad'), '');
+});
 
 // —— 样本数据 ——
 function buildNavHistory(days, baseNav = 1.2) {
@@ -126,6 +136,27 @@ const SAMPLE_MACRO = {
 };
 
 console.log('== 渲染冒烟 ==');
+
+check('marketPage：涨跌前 10 热力图色块与刷新入口', () => {
+  const sectors = [
+    { code: 'BK1', name: '半导体', changePct: 4.2 },
+    { code: 'BK2', name: '白酒', changePct: 1.1 },
+    { code: 'BK3', name: '银行', changePct: -2.3 }
+  ];
+  const html = views.marketPage({ ...topSectorMovers(sectors), total: sectors.length }, { updatedAt: Date.now() });
+  assert.match(html, /市场板块/);
+  assert.match(html, /领涨板块/);
+  assert.match(html, /领跌板块/);
+  assert.match(html, /heat-cell up l4/);  // 4.2% → 档位 4 红色块
+  assert.match(html, /heat-cell down l3/); // -2.3% → 档位 3 绿色块
+  assert.match(html, /半导体/);
+  assert.match(html, /data-action="market-refresh"/);
+  assert.match(html, /data-action="back"/);
+  // 空数据空态
+  const empty = views.marketPage({ up: [], down: [], total: 0 }, {});
+  assert.match(empty, /暂无上涨板块/);
+  assert.match(empty, /暂无下跌板块/);
+});
 
 check('holdingsPage：hero / 基金卡 / 筛选工具栏关键结构', () => {
   const html = views.holdingsPage(state, metricsMap, { filterState: null });
@@ -463,31 +494,6 @@ check('macroPage：数据态渲染速览 + 七张指标卡', () => {
   assert.match(html, /通胀与景气/);
   assert.match(html, /COMEX 黄金/);
   assert.match(html, /NYMEX 原油/);
-  assert.match(html, /板块热力图/);
-  assert.match(html, /板块数据暂不可用/); // 未传 sectors 时的占位态
-});
-
-check('macroPage：板块热力图极值聚焦与展开全部', () => {
-  const mk = (i) => ({ code: `BK${String(i).padStart(4, '0')}`, name: `板块${i}`, changePct: (i % 9) - 4, upCount: i, downCount: 1, leader: '领涨股', leaderPct: 9.9 });
-  const sectors = Array.from({ length: 50 }, (_, i) => mk(i));
-  const html = views.macroPage(SAMPLE_MACRO, { sectors });
-  assert.match(html, /全市场宽度：上涨 \d+ 家/);
-  assert.match(html, /展开全部 50 个板块/);
-  assert.match(html, /hm-up-\d/);
-  assert.match(html, /hm-down-\d/);
-  // 极值模式只渲染 40 格（涨跌各前 20）
-  assert.equal((html.match(/hm-cell /g) || []).length, 40);
-  const expanded = views.macroPage(SAMPLE_MACRO, { sectors, sectorExpanded: true });
-  assert.equal((expanded.match(/hm-cell /g) || []).length, 50);
-  assert.doesNotMatch(expanded, /展开全部/);
-});
-
-check('弹层模板：板块详情 sheet', () => {
-  const body = views.sectorSheet({ code: 'BK1356', name: '集成电路制造', changePct: 1.77, upCount: 7, downCount: 0, leader: '华虹宏力', leaderPct: 4.84 }).body;
-  assert.match(body, /板块涨跌/);
-  assert.match(body, /\+1\.77%/);
-  assert.match(body, /领涨股/);
-  assert.match(body, /华虹宏力/);
 });
 
 check('弹层模板：period / target / watch / sip sheet', () => {
@@ -512,6 +518,25 @@ check('弹层模板：添加基金 / 交易 / 手动净值 / 批量导入（字�
   assert.match(views.tradeSheetBody(fund, metrics), /add-trade/);
   assert.match(views.manualNavSheetBody(fund), /manual-nav/);
   assert.match(views.batchImportSheetBody(), /batch-import/);
+});
+
+check('弹层模板：买入计价方式分段（按金额/按份额）', () => {
+  const body = views.tradeSheetBody(fund, metrics, { type: 'BUY' });
+  assert.match(body, /data-buy-mode/);
+  assert.match(body, /name="buyMode" value="AMOUNT" checked/); // 默认按金额
+  assert.match(body, /name="buyMode" value="SHARES"/);
+  assert.match(body, /data-buy-input="AMOUNT"/);
+  assert.match(body, /data-buy-input="SHARES" hidden/); // 默认隐藏份额输入
+  assert.match(body, /name="buyShares"/);
+  // 编辑份额买入记录时回填份额并切到按份额模式
+  const editBody = views.tradeSheetBody(fund, metrics, {
+    type: 'BUY',
+    editId: 't1',
+    shares: 500,
+    buyByShares: true
+  });
+  assert.match(editBody, /name="buyMode" value="SHARES" checked/);
+  assert.match(editBody, /name="buyShares" value="500"/);
 });
 
 check('弹层模板：批量导入预览行渲染', () => {

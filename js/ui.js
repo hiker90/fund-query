@@ -54,6 +54,15 @@ export function fmtCnClock(ts) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** 北京时区（UTC+8）日期键 YYYY-MM-DD，与设备时区无关（口径同 fmtCnClock：位移后取本地时区分量） */
+export function cnDayKey(ts = Date.now()) {
+  const base = Number(ts);
+  if (!Number.isFinite(base)) return '';
+  const d = new Date(base + (new Date(base).getTimezoneOffset() + 480) * 60000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function fmtDate(iso) {
   if (!iso) return '—';
   const parts = String(iso).split('-');
