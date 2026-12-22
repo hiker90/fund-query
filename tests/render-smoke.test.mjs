@@ -202,6 +202,40 @@ check('holdingsPage：区间收益激活时显示 tabs 与持仓加权汇总', (
   assert.match(html, /净值涨跌/); // fund-period 行
 });
 
+check('holdingsPage：区间涨跌降序排序（上涨基金在前）', () => {
+  const baseHist = [
+    { date: '2026-10-30', nav: 1 },
+    { date: '2026-11-01', nav: 1 },
+    { date: '2026-12-07', nav: 1.3 }
+  ];
+  const upFund = { ...buildFund(), id: 'f-up', code: '000001', name: '上涨基金', nav: 1.3, navHistory: baseHist };
+  const downFund = {
+    ...buildFund(),
+    id: 'f-down',
+    code: '000002',
+    name: '下跌基金',
+    nav: 0.9,
+    navHistory: baseHist.map((p) => ({ ...p, nav: p.date === '2026-12-07' ? 0.9 : p.nav }))
+  };
+  const twoState = { ...buildState(upFund), funds: [downFund, upFund] }; // 输入顺序故意颠倒
+  const twoMap = new Map([
+    [downFund.id, computeFundMetrics(downFund)],
+    [upFund.id, computeFundMetrics(upFund)]
+  ]);
+  const html = views.holdingsPage(twoState, twoMap, {
+    filterState: null,
+    sortBy: 'periodReturn',
+    sortDir: 'desc',
+    period: { key: 'CUSTOM', date: '2026-11-01' }
+  });
+  // 仅比较基金列表区（今日关注卡也可能出现基金名，会干扰全局索引）
+  const listHtml = html.slice(html.indexOf('class="fund-list"'));
+  const idxUp = listHtml.indexOf('上涨基金');
+  const idxDown = listHtml.indexOf('下跌基金');
+  assert.ok(idxUp >= 0 && idxDown >= 0, '两只基金均应渲染');
+  assert.ok(idxUp < idxDown, '区间涨跌降序：上涨基金应排在下跌基金之前');
+});
+
 check('holdingsSortSheetBody：含区间涨跌维度与未激活提示', () => {
   const body = views.holdingsSortSheetBody('periodReturn', 'desc', false);
   assert.match(body, /区间涨跌/);
@@ -247,6 +281,13 @@ check('holdingsPage：估值水平胶囊渲染', () => {
     valuations: new Map([['110022', { percentile: 78, label: '高估', tone: 'danger' }]])
   });
   assert.match(html, /估值 78%·高估/);
+});
+
+check('holdingsPage：规则轨道图例止损/止盈为涨跌比例，成本为净值', () => {
+  const html = views.holdingsPage(state, metricsMap, { filterState: null });
+  assert.match(html, /止损 -12%/); // 默认方案止损 12%
+  assert.match(html, /止盈 \+20%/); // 默认方案止盈 20%
+  assert.match(html, /成本 1\.2000/); // 成本仍按净值展示
 });
 
 check('detailPage：详情页全部卡片结构', () => {

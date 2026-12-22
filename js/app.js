@@ -72,6 +72,27 @@ let holdingsSortDir = 'asc';   // 'asc' | 'desc'
 let holdingsPeriodKey = null;
 let holdingsPeriodDate = '';
 
+// 区间激活前的排序快照：激活区间时自动切「区间涨跌降序」，取消区间时还原
+let periodPrevSort = null;
+
+/** 区间激活 → 自动切换到区间涨跌降序（沿用默认排序时先记下原排序） */
+function activatePeriodSort() {
+  if (holdingsSortBy !== 'periodReturn') {
+    periodPrevSort = { by: holdingsSortBy, dir: holdingsSortDir };
+  }
+  holdingsSortBy = 'periodReturn';
+  holdingsSortDir = 'desc';
+}
+
+/** 区间取消 → 若仍停留在区间维度则还原原排序（用户手动改过排序则尊重其选择） */
+function restorePeriodSort() {
+  if (holdingsSortBy !== 'periodReturn') return;
+  const prev = periodPrevSort || { by: 'status', dir: 'asc' };
+  holdingsSortBy = prev.by;
+  holdingsSortDir = prev.dir;
+  periodPrevSort = null;
+}
+
 // 持仓页按需拉取：进入路由时自动拉一次，5 分钟内不重复（无定时器轮询）
 let lastAutoFetchAt = 0;
 const AUTO_FETCH_GAP_MS = 5 * 60 * 1000;
@@ -1027,6 +1048,7 @@ function handlePeriod(form) {
   }
   holdingsPeriodKey = 'CUSTOM';
   holdingsPeriodDate = date;
+  activatePeriodSort();
   hideSheet();
   render();
   toast(`已按 ${date} 起计算区间收益`, 'success');
@@ -1993,8 +2015,11 @@ document.addEventListener('click', (event) => {
         showSheet(views.periodSheet(holdingsPeriodKey === 'CUSTOM' ? holdingsPeriodDate : ''));
         break;
       }
-      // 同一预置再点一次 → 取消
-      holdingsPeriodKey = holdingsPeriodKey === key ? null : key;
+      // 同一预置再点一次 → 取消（排序还原）
+      const cancel = holdingsPeriodKey === key;
+      holdingsPeriodKey = cancel ? null : key;
+      if (cancel) restorePeriodSort();
+      else activatePeriodSort();
       render();
       break;
     }

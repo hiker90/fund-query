@@ -58,6 +58,11 @@ function navMarkerPosition(metrics) {
 export function ruleTrack(metrics) {
   if (!metrics.avgCost || !metrics.strategy) return '';
   const position = navMarkerPosition(metrics);
+  // 止损/止盈标签展示本基金生效方案的涨跌比例（成本仍为净值口径）
+  const ratioText = (value, sign) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? `${sign}${Number(n.toFixed(1))}%` : '—';
+  };
   return `
     <div class="rule-track" aria-hidden="true">
       <span class="rule-zone"></span>
@@ -67,9 +72,9 @@ export function ruleTrack(metrics) {
       <span class="rule-nav" style="left:${position.toFixed(1)}%"></span>
     </div>
     <div class="rule-legend">
-      <span>止损 ${fmtNav(metrics.stopLossNav)}</span>
+      <span>止损 ${ratioText(metrics.strategy.stopLossPct, '-')}</span>
       <span>成本 ${fmtNav(metrics.avgCost)}</span>
-      <span>止盈 ${fmtNav(metrics.takeProfitNav)}</span>
+      <span>止盈 ${ratioText(metrics.strategy.takeProfitPct, '+')}</span>
     </div>`;
 }
 
