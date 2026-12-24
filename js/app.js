@@ -6,7 +6,7 @@ import {
   computeConversion,
   computePeakNav,
   computeSipTrades,
-  nextDay,
+  mergeSipSegments,
   recomputeSipAggregate,
   sipSegments,
   fundAssetKind,
@@ -758,35 +758,22 @@ function handleSip(form) {
   const weekday = freq === 'WEEKLY' ? sipWeekdayDraft : 1;
   const nextSegment = { startDate, freq, weekday, amount };
   const prevSegments = sipSegments(prev);
-  const prevCurrent = prevSegments.length ? prevSegments[prevSegments.length - 1] : null;
 
-  // 计划未变化（起始日、频率、周几、金额都相同）→ 直接返回，避免无意义分段累积
-  if (
-    prev &&
-    startDate === prevSegments[0].startDate &&
-    prevCurrent &&
-    prevCurrent.freq === freq &&
-    prevCurrent.weekday === weekday &&
-    Math.abs(prevCurrent.amount - amount) < 1e-9
-  ) {
+  // 分段方案（最新计划优先）：新计划自所选起始日起生效，
+  // 该日及之后的所有旧段被覆盖（含已执行的交叉区间，由 recomputeSipAggregate 重算），更早的旧段保留
+  const segments = mergeSipSegments(prevSegments, nextSegment);
+
+  // 计划完全未变化（分段逐段一致）→ 直接返回，避免无意义分段累积与重算
+  const unchanged = prevSegments.length === segments.length && prevSegments.every((seg, index) => (
+    seg.startDate === segments[index].startDate
+    && seg.freq === segments[index].freq
+    && seg.weekday === segments[index].weekday
+    && Math.abs(seg.amount - segments[index].amount) < 1e-9
+  ));
+  if (unchanged) {
     hideSheet();
     toast('定投计划未变化', 'warn');
     return;
-  }
-
-  // 分段方案：
-  // - 起始日未改 → 视为「自下一执行期起生效」，保留全部历史分段（不重写已发生记录）
-  // - 起始日改早/改晚 → 以新起始日为准覆盖其后的旧方案，并回算交叉区间的定投记录
-  let segments;
-  if (!prevSegments.length) {
-    segments = [nextSegment];
-  } else if (startDate === prevSegments[0].startDate) {
-    const from = prev.lastDate ? nextDay(prev.lastDate) : startDate;
-    segments = prevSegments.filter((seg) => seg.startDate < from);
-    segments.push({ ...nextSegment, startDate: from });
-  } else {
-    segments = prevSegments.filter((seg) => seg.startDate < startDate);
-    segments.push(nextSegment);
   }
 
   const nextSip = {
@@ -811,12 +798,12 @@ function handleSip(form) {
   hideSheet();
   applySip();
   render();
-  const backdated = prev && startDate !== prevSegments[0].startDate && prev.lastDate && startDate <= prev.lastDate;
+  const backdated = Boolean(prev && prev.lastDate && startDate <= prev.lastDate);
   toast(
     backdated
       ? `定投计划已更新，已按新方案重算 ${startDate} 起的定投记录`
       : prev
-        ? '定投计划已更新，自下一执行期生效'
+        ? `定投计划已更新，自 ${startDate} 起生效`
         : '定投计划已保存',
     'success'
   );

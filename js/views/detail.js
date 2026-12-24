@@ -532,10 +532,14 @@ function sipCard(metrics) {
 function sipSheetBody(fund, today) {
   const sip = fund.sip && fund.sip.enabled ? fund.sip : { freq: 'DAILY', weekday: 1, amount: '', startDate: today };
   const isWeekly = sip.freq === 'WEEKLY';
+  // 起始日期默认回填「当前生效方案」（最后一段）的起始日：只改金额时从当前方案起算，
+  // 想覆盖更早记录则手动把起始日往前选
+  const segments = sipSegments(sip);
+  const currentStart = segments.length ? segments[segments.length - 1].startDate : '';
   return `
     <form class="form" data-form="save-sip" data-fund="${esc(fund.id)}">
       <p class="hint">启用后每次刷新会自动为已出净值的交易日补记定投买入（周末与节假日自动跳过）。</p>
-      <p class="hint">修改起始日期会对该日期之后的定投记录按新方案重新计算（更早的记录保持不变）。</p>
+      <p class="hint">起始日期即新方案生效日：该日及之后已记录的定投会按新方案重新计算，更早的记录保持不变。</p>
       <div class="segmented">
         <label><input type="radio" name="freq" value="DAILY" ${isWeekly ? '' : 'checked'} data-toggle="sip-panel"><span>每日</span></label>
         <label><input type="radio" name="freq" value="WEEKLY" ${isWeekly ? 'checked' : ''} data-toggle="sip-panel"><span>每周</span></label>
@@ -548,7 +552,7 @@ function sipSheetBody(fund, today) {
         </div>
       </div>
       ${field({ label: '每期金额（元）', name: 'amount', value: sip.amount || '', placeholder: '500' })}
-      ${field({ label: '起始日期', name: 'startDate', value: sip.startDate || today, type: 'date', inputmode: 'none' })}
+      ${field({ label: '起始日期', name: 'startDate', value: currentStart || sip.startDate || today, type: 'date', inputmode: 'none' })}
       <button class="btn primary block" type="submit">保存定投计划</button>
     </form>`;
 }

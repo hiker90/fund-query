@@ -153,6 +153,25 @@ export function sipSegments(sip) {
   return [];
 }
 
+/**
+ * 合并新方案段（纯函数）：新计划自其起始日起生效，
+ * 该日及之后覆盖的全部旧段被丢弃（同一交易日多段覆盖时以最新计划为准），更早的旧段保留。
+ * 起始日相同视为同一段（新参数覆盖旧参数）。
+ */
+export function mergeSipSegments(prevSegments, nextSegment) {
+  const base = (Array.isArray(prevSegments) ? prevSegments : []).filter((seg) => seg && seg.startDate);
+  if (!nextSegment || !/^\d{4}-\d{2}-\d{2}$/.test(String(nextSegment.startDate || ''))) {
+    return base;
+  }
+  const seg = {
+    startDate: String(nextSegment.startDate),
+    freq: nextSegment.freq === 'WEEKLY' ? 'WEEKLY' : 'DAILY',
+    weekday: Number(nextSegment.weekday) >= 1 && Number(nextSegment.weekday) <= 5 ? Number(nextSegment.weekday) : 1,
+    amount: num(nextSegment.amount)
+  };
+  return [...base.filter((item) => item.startDate < seg.startDate), seg];
+}
+
 /** 取某日生效的定投方案段（最后一个 startDate ≤ date 的段） */
 export function sipSegmentAt(segments, date) {
   let hit = null;

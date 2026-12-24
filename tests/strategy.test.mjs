@@ -39,6 +39,7 @@ import {
   OPTIMIZER_VOL_SCALE_LIMITS,
   OPTIMIZER_WEIGHTS,
   computeSipTrades,
+  mergeSipSegments,
   recomputeSipAggregate,
   sipSegments,
   sipSyntheticTrade,
@@ -1015,6 +1016,93 @@ test('定投：回溯修改起始日 → recomputeSipAggregate 重算交叉区�
   // 回算后继续执行：03-06 按新计划金额 10
   const after = computeSipTrades(fund, { ...next, totalShares: agg.totalShares, totalAmount: agg.totalAmount });
   assert.deepEqual(after.map((t) => [t.date, t.amount]), [['2026-03-06', 10]], '新分段对其后执行生效');
+});
+
+test('定投：mergeSipSegments 新计划自起始日起覆盖其后旧段（最新计划优先）', () => {
+  const prev = [
+    { startDate: '2026-01-05', freq: 'DAILY', weekday: 1, amount: 100 },
+    { startDate: '2026-03-02', freq: 'DAILY', weekday: 1, amount: 200 }
+  ];
+  // 起始日落在两段之间 → 更早的 01-05 段保留，03-02 段被新计划覆盖
+  assert.deepEqual(
+    mergeSipSegments(prev, { startDate: '2026-02-02', freq: 'DAILY', weekday: 1, amount: 300 }),
+    [
+      { startDate: '2026-01-05', freq: 'DAILY', weekday: 1, amount: 100 },
+      { startDate: '2026-02-02', freq: 'DAILY', weekday: 1, amount: 300 }
+    ],
+    '交叉区间以新计划为准'
+  );
+  // 起始日与某旧段相同 → 该段参数被替换（同一交易日多方案以最新为准）
+  assert.deepEqual(
+    mergeSipSegments(prev, { startDate: '2026-03-02', freq: 'DAILY', weekday: 1, amount: 999 }),
+    [
+      { startDate: '2026-01-05', freq: 'DAILY', weekday: 1, amount: 100 },
+      { startDate: '2026-03-02', freq: 'DAILY', weekday: 1, amount: 999 }
+    ]
+  );
+  // 起始日早于全部旧段 → 旧段全部被覆盖
+  assert.deepEqual(
+    mergeSipSegments(prev, { startDate: '2026-01-05', freq: 'WEEKLY', weekday: 3, amount: 50 }),
+    [{ startDate: '2026-01-05', freq: 'WEEKLY', weekday: 3, amount: 50 }]
+  );
+});
+
+test('定投：多次编辑计划后每个交易日均以最新计划为准', () => {
+  // 2026-01-05 ~ 2026-03-31 工作日净值（净值恒为 1，便于按金额核对）
+  const navHistory = [];
+  for (let d = new Date('2026-01-05T12:00:00'); d <= new Date('2026-03-31T12:00:00'); d.setDate(d.getDate() + 1)) {
+    if (d.getDay() === 0 || d.getDay() === 6) continue;
+    navHistory.push({ date: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, nav: 1 });
+  }
+  const fund = { navHistory };
+  // 与 app.js::handleSip 同口径：合并分段 → 回算交叉区间 → 执行待投
+  const save = (startDate, amount) => {
+    const prev = fund.sip || null;
+    const segments = mergeSipSegments(prev ? sipSegments(prev) : [], { startDate, freq: 'DAILY', weekday: 1, amount });
+    const next = {
+      enabled: true,
+      freq: 'DAILY',
+      weekday: 1,
+      amount,
+      startDate: segments[0].startDate,
+      segments,
+      totalShares: prev ? prev.totalShares : 0,
+      totalAmount: prev ? prev.totalAmount : 0,
+      lastDate: prev ? prev.lastDate : ''
+    };
+    if (prev) {
+      const agg = recomputeSipAggregate(fund, next, prev);
+      next.totalShares = agg.totalShares;
+      next.totalAmount = agg.totalAmount;
+    }
+    fund.sip = next;
+    computeSipTrades(fund, next).forEach((item) => {
+      next.totalAmount += item.amount;
+      next.totalShares += item.shares;
+      next.lastDate = item.date;
+    });
+  };
+  save('2026-01-05', 100);
+  save('2026-02-02', 200);
+  save('2026-03-02', 300);
+  save('2026-02-16', 500); // 回溯到 02-02 ~ 03-02 之间 → 两段都被覆盖
+  save('2026-02-16', 700); // 起始日不变改金额 → 仍自 02-16 生效
+
+  // 终态：01-05 起 100、02-02 起 200、02-16 起 700；03-02 段被回溯编辑覆盖
+  assert.deepEqual(fund.sip.segments, [
+    { startDate: '2026-01-05', freq: 'DAILY', weekday: 1, amount: 100 },
+    { startDate: '2026-02-02', freq: 'DAILY', weekday: 1, amount: 200 },
+    { startDate: '2026-02-16', freq: 'DAILY', weekday: 1, amount: 700 }
+  ]);
+  // 每个交易日只按「最近一次覆盖它的方案」计一次金额
+  const expected = navHistory.reduce((sum, point) => {
+    if (point.date >= '2026-02-16') return sum + 700;
+    if (point.date >= '2026-02-02') return sum + 200;
+    return sum + 100;
+  }, 0);
+  close(fund.sip.totalAmount, expected, 1e-9, '累计金额按最终方案逐日重算');
+  close(fund.sip.totalShares, expected, 1e-9, '净值 1 时份额与金额一致');
+  assert.equal(fund.sip.lastDate, navHistory[navHistory.length - 1].date, '无重复执行');
 });
 
 test('定投：旧累计小于窗口理论值（净值回填补齐）时不被清零', () => {
