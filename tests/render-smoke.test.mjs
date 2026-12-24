@@ -263,6 +263,11 @@ check('holdingsPage：盘中参考行渲染（对标名称 + 实时涨跌 + 估�
   assert.match(html, /盘中参考 · 中证消费/);
   assert.match(html, /\+0\.82%/);
   assert.match(html, /估算 10:05/, '更新时间按北京 UTC+8 显示 HH:MM');
+  // 预估持仓收益 =（估算市值 − 成本）/成本（1.5×1.0082 = 1.5123）
+  assert.match(html, /预估持仓收益/);
+  assert.match(html, /估算净值 1\.5123/);
+  assert.match(html, /class="fund-est-main"/);
+  assert.match(html, /class="fund-est-sub"/);
 });
 
 check('holdingsPage：行情缺失时盘中参考行降级显示「—」占位（不隐藏）', () => {
@@ -578,6 +583,32 @@ check('弹层模板：买入计价方式分段（按金额/按份额）', () => 
   });
   assert.match(editBody, /name="buyMode" value="SHARES" checked/);
   assert.match(editBody, /name="buyShares" value="500"/);
+});
+
+check('弹层模板：转换面板（转入基金选择 + 转出份额）', () => {
+  const body = views.tradeSheetBody(fund, metrics, {
+    type: 'CONVERT',
+    funds: [
+      { id: fund.id, code: '110022', name: '易方达消费行业股票A' },
+      { id: 'other', code: '000002', name: '华夏成长混合' }
+    ]
+  });
+  assert.match(body, /name="type" value="CONVERT" checked/);
+  // 三段式分段：转换排在卖出之前，同行三等分
+  assert.ok(
+    body.indexOf('value="CONVERT"') < body.indexOf('value="SELL"'),
+    '转换按钮应位于卖出之前'
+  );
+  assert.match(body, /class="segmented segmented-3"/);
+  assert.match(body, /data-trade-panel="CONVERT"/);
+  assert.match(body, /name="convertFund"/);
+  assert.match(body, /华夏成长混合（000002）/); // 候选转入基金
+  assert.doesNotMatch(body, /<option value="f1"/); // 排除当前基金自身
+  assert.match(body, /name="convertShares"/);
+  assert.match(body, /登记转换/);
+  // 无其他基金时给出引导提示
+  const empty = views.tradeSheetBody(fund, metrics, { type: 'CONVERT', funds: [] });
+  assert.match(empty, /暂无可转入的基金/);
 });
 
 check('弹层模板：批量导入预览行渲染', () => {

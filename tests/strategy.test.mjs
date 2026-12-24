@@ -5,6 +5,8 @@ import {
   backtestStrategy,
   classifyAssetClass,
   computeFundMetrics,
+  estimateIntradayReturn,
+  computeConversion,
   computeFundTargets,
   computePeriodWeightedReturn,
   computePortfolio,
@@ -37,6 +39,8 @@ import {
   OPTIMIZER_VOL_SCALE_LIMITS,
   OPTIMIZER_WEIGHTS,
   computeSipTrades,
+  recomputeSipAggregate,
+  sipSegments,
   sipSyntheticTrade,
   recommendAssetScheme,
   resolveFundStrategy,
@@ -966,6 +970,108 @@ test('定投：computeSipTrades 只对有净值的交易日补投（节假日自
   assert.equal(trades[0].amount, 300);
 });
 
+test('定投：回溯修改起始日 → recomputeSipAggregate 重算交叉区间累计', () => {
+  // 净值覆盖：2026-01-01 ~ 2026-03-06（均为工作日）
+  const navHistory = [
+    { date: '2026-01-01', nav: 1 },
+    { date: '2026-01-02', nav: 1 },
+    { date: '2026-02-27', nav: 1 },
+    { date: '2026-03-02', nav: 1 },
+    { date: '2026-03-03', nav: 1 },
+    { date: '2026-03-04', nav: 1 },
+    { date: '2026-03-05', nav: 1 },
+    { date: '2026-03-06', nav: 1 }
+  ];
+  const fund = { navHistory };
+  // 老计划：2026-01-01 起每日 100，已执行到 2026-03-05（7 个交易日 → 700 元 / 700 份）
+  const prev = {
+    enabled: true,
+    freq: 'DAILY',
+    weekday: 1,
+    amount: 100,
+    startDate: '2026-01-01',
+    segments: [{ startDate: '2026-01-01', freq: 'DAILY', weekday: 1, amount: 100 }],
+    totalShares: 700,
+    totalAmount: 700,
+    lastDate: '2026-03-05'
+  };
+  const executed = computeSipTrades(fund, prev);
+  assert.deepEqual(executed.map((t) => t.date), ['2026-03-06'], '老计划只剩 03-06 待执行');
+
+  // 新计划：2026-03-01 起每日 10 → 交叉区间 03-02~03-05 由 100 修正为 10
+  const next = {
+    ...prev,
+    amount: 10,
+    segments: [
+      { startDate: '2026-01-01', freq: 'DAILY', weekday: 1, amount: 100 },
+      { startDate: '2026-03-01', freq: 'DAILY', weekday: 1, amount: 10 }
+    ]
+  };
+  const agg = recomputeSipAggregate(fund, next, prev);
+  // 01-01、01-02、02-27 三段按 100 = 300；03-02~03-05 四段按 10 = 40
+  close(agg.totalAmount, 340, 1e-9, '交叉区间按新计划重算');
+  close(agg.totalShares, 340, 1e-9, '份额同步重算（净值 1）');
+
+  // 回算后继续执行：03-06 按新计划金额 10
+  const after = computeSipTrades(fund, { ...next, totalShares: agg.totalShares, totalAmount: agg.totalAmount });
+  assert.deepEqual(after.map((t) => [t.date, t.amount]), [['2026-03-06', 10]], '新分段对其后执行生效');
+});
+
+test('定投：旧累计小于窗口理论值（净值回填补齐）时不被清零', () => {
+  const fund = {
+    navHistory: [
+      { date: '2026-01-01', nav: 1 },
+      { date: '2026-01-02', nav: 1 },
+      { date: '2026-02-27', nav: 1 },
+      { date: '2026-03-02', nav: 1 }
+    ]
+  };
+  // 旧累计只记录了 100（实际窗口内按旧方案应为 400）→ 差额不倒扣
+  const prev = {
+    enabled: true,
+    segments: [{ startDate: '2026-01-01', freq: 'DAILY', weekday: 1, amount: 100 }],
+    totalShares: 100,
+    totalAmount: 100,
+    lastDate: '2026-03-02'
+  };
+  const next = {
+    ...prev,
+    segments: [
+      { startDate: '2026-01-01', freq: 'DAILY', weekday: 1, amount: 100 },
+      { startDate: '2026-02-01', freq: 'DAILY', weekday: 1, amount: 50 }
+    ]
+  };
+  const agg = recomputeSipAggregate(fund, next, prev);
+  // 01-01、01-02 按 100 = 200；02-27、03-02 按 50 = 100
+  close(agg.totalAmount, 300, 1e-9, '按窗口内新方案重算且不清零');
+});
+
+test('定投：分段方案按当日生效段执行（旧段金额不随后续分段变化）', () => {
+  const fund = {
+    navHistory: [
+      { date: '2026-03-04', nav: 1 },
+      { date: '2026-03-05', nav: 1 },
+      { date: '2026-03-06', nav: 1 }
+    ]
+  };
+  const sip = {
+    enabled: true,
+    segments: [
+      { startDate: '2026-03-01', freq: 'DAILY', weekday: 1, amount: 100 },
+      { startDate: '2026-03-05', freq: 'DAILY', weekday: 1, amount: 10 }
+    ],
+    totalShares: 0,
+    totalAmount: 0,
+    lastDate: ''
+  };
+  const rows = computeSipTrades(fund, sip);
+  assert.deepEqual(rows.map((t) => [t.date, t.amount]), [
+    ['2026-03-04', 100],
+    ['2026-03-05', 10],
+    ['2026-03-06', 10]
+  ]);
+});
+
 test('定投：computeSipTrades 从最近执行日次日续投，不重复历史', () => {
   const fund = {
     navHistory: [
@@ -1714,6 +1820,112 @@ test('settlePendingTrades：按份额买入暂存记录以当日净值结算金�
   close(trades[1].shares, 500, 1e-9, '份额保持不变');
   close(computePosition(fund.trades).shares, 1000, 1e-9, '暂存份额买入不参与持仓');
   close(computePosition(trades).shares, 1500, 1e-9, '结算后份额计入持仓');
+});
+
+test('estimateIntradayReturn：按估算净值折算持仓总收益率', () => {
+  const metrics = {
+    nav: 1.2,
+    settledShares: 1000,
+    todayNavValue: 0,
+    position: { cost: 1000 }
+  };
+  const est = estimateIntradayReturn(metrics, 2);
+  close(est.estNav, 1.224, 1e-9, '估算净值 = 净值 × (1 + 盘中涨跌)');
+  close(est.estValue, 1224, 1e-6, '估算市值');
+  close(est.pnlPct, 22.4, 1e-6, '预估持仓收益率');
+  // 当日买入份额按成交净值计价，不随盘中涨跌
+  const withTodayBuy = { ...metrics, settledShares: 500, todayNavValue: 600, position: { cost: 1200 } };
+  const zero = estimateIntradayReturn(withTodayBuy, 0);
+  close(zero.estValue, 1200, 1e-6, '无波动时估算市值 = 当日买入市值 + 存量市值');
+  close(zero.pnlPct, 0, 1e-9, '无波动时收益率为 0');
+  // 非法输入
+  assert.equal(estimateIntradayReturn({ ...metrics, position: { cost: 0 } }, 1), null, '无持仓不估算');
+  assert.equal(estimateIntradayReturn(metrics, NaN), null, '涨跌非法返回 null');
+  assert.equal(estimateIntradayReturn({ ...metrics, nav: 0 }, 1), null, '净值缺失返回 null');
+});
+
+test('computeConversion：转出份额 × 源净值 = 转出金额，再按目标净值折算转入份额', () => {
+  const source = fundWith([buy('2026-11-01', 1, 10000)], {
+    nav: 1.2,
+    navDate: '2026-11-25',
+    navHistory: [{ date: '2026-11-25', nav: 1.2 }]
+  });
+  const target = {
+    ...fundWith([], { id: 'f2', code: '000002', nav: 2, navDate: '2026-11-25' }),
+    navHistory: [{ date: '2026-11-25', nav: 2 }]
+  };
+  const plan = computeConversion(source, target, '2026-11-25', 500);
+  assert.equal(plan.ok, true);
+  close(plan.sourceNav, 1.2, 1e-9, '转出净值');
+  close(plan.targetNav, 2, 1e-9, '转入净值');
+  close(plan.amount, 600, 1e-9, '转出金额 = 500 × 1.2');
+  close(plan.targetShares, 300, 1e-9, '转入份额 = 600 ÷ 2');
+  assert.equal(plan.targetPending, false);
+});
+
+test('computeConversion：源基金当日净值未公布 → 允许登记，标记源/目标暂存', () => {
+  const source = fundWith([buy('2026-11-01', 1, 10000)], { nav: 1.2, navDate: '2026-11-24', navHistory: [] });
+  const target = fundWith([], { id: 'f2', code: '000002', nav: 2, navDate: '2026-11-25' });
+  const plan = computeConversion(source, target, '2026-11-25', 500);
+  assert.equal(plan.ok, true, '净值未公布时仍可登记转换');
+  assert.equal(plan.sourcePending, true, '源基金转出记录待结算');
+  close(plan.amount, 0, 1e-9, '金额待源净值确定');
+  assert.equal(plan.targetPending, true, '转入记录同步暂存');
+  close(plan.targetShares, 0, 1e-9, '转入份额待金额与目标净值确定');
+});
+
+test('settlePendingTrades：转换转入记录金额未回填时保持暂存（不按 0 份额结算）', () => {
+  const fund = {
+    navHistory: [{ date: '2026-11-25', nav: 2 }],
+    trades: [
+      {
+        id: 'c1',
+        type: 'BUY',
+        date: '2026-11-25',
+        nav: 0,
+        amount: 0,
+        shares: 0,
+        fee: 0,
+        source: 'CONVERT',
+        pending: true,
+        convertId: 'x',
+        createdAt: 1
+      }
+    ]
+  };
+  const { trades, settledCount } = settlePendingTrades(fund);
+  assert.equal(settledCount, 0, '金额未知时不结算');
+  assert.equal(trades[0].pending, true);
+  assert.equal(trades[0].shares, 0);
+  // 金额回填后（源基金转出结算）再按目标净值结算份额
+  const filled = settlePendingTrades({ ...fund, trades: [{ ...fund.trades[0], amount: 1000 }] });
+  assert.equal(filled.settledCount, 1);
+  close(filled.trades[0].shares, 500, 1e-9, '份额 = 转入金额 ÷ 目标净值');
+});
+
+test('computeConversion：目标基金净值未公布 → 金额确定、转入份额待结算', () => {
+  const source = fundWith([buy('2026-11-01', 1, 10000)], {
+    nav: 1.2,
+    navDate: '2026-11-25',
+    navHistory: [{ date: '2026-11-25', nav: 1.2 }]
+  });
+  const target = fundWith([], { id: 'f2', code: '000002', nav: 2, navDate: '2026-11-24', navHistory: [] });
+  const plan = computeConversion(source, target, '2026-11-25', 500);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.targetPending, true);
+  close(plan.amount, 600, 1e-9, '转出金额仍按源基金净值确定');
+  close(plan.targetShares, 0, 1e-9, '转入份额待净值结算');
+});
+
+test('computeConversion：非法输入（同基金 / 零份额 / 缺目标）拒绝', () => {
+  const fund = fundWith([buy('2026-11-01', 1, 10000)], {
+    nav: 1.2,
+    navDate: '2026-11-25',
+    navHistory: [{ date: '2026-11-25', nav: 1.2 }]
+  });
+  assert.equal(computeConversion(fund, { ...fund }, '2026-11-25', 100).ok, false, '转入基金不能是当前基金');
+  assert.equal(computeConversion(fund, null, '2026-11-25', 100).ok, false, '缺少目标基金');
+  assert.equal(computeConversion(fund, { ...fund, id: 'f2', code: '000002' }, '2026-11-25', 0).ok, false, '份额必须大于 0');
 });
 
 test('settlePendingTrades：SELL 暂存记录以当日净值结算金额', () => {

@@ -1989,6 +1989,17 @@ a {
   display: block;
 }
 
+/* 三段式（交易类型：买入 / 转换 / 卖出）：同行三等分，文案不换行 */
+.segmented.segmented-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.segmented.segmented-3 span {
+  font-size: 13px;
+  white-space: nowrap;
+  padding: 0 4px;
+}
+
 .segmented input {
   position: absolute;
   opacity: 0;
@@ -2892,19 +2903,37 @@ a {
 /* 持仓卡片盘中估值行（fundgz 实时估值） */
 .fund-est {
   display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-top: 6px;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: var(--accent-soft);
   font-size: 12px;
 }
 
+.fund-est-main,
+.fund-est-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
 .fund-est span {
-  color: var(--muted);
+  color: var(--text-2);
 }
 
 .fund-est b {
   font-size: 14px;
   font-weight: 700;
+}
+
+.fund-est-sub span {
+  color: var(--muted);
+}
+
+.fund-est-sub b {
+  font-size: 13px;
 }
 
 .fund-est small {

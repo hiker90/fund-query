@@ -12,7 +12,7 @@ import {
   num,
   toneClass
 } from '../ui.js';
-import { computeFundTargets, computePeriodReturn, computePeriodWeightedReturn, resolvePeriodStartDate, summarizeAttention } from '../strategy.js';
+import { computeFundTargets, computePeriodReturn, computePeriodWeightedReturn, estimateIntradayReturn, resolvePeriodStartDate, summarizeAttention } from '../strategy.js';
 import {
   STATUS_META,
   statusMeta,
@@ -126,18 +126,31 @@ function attentionCardHtml(metricsList) {
 /**
  * 盘中对标参考行：交易时段始终渲染（app 层 isTradingTime 门控）。
  * 标注更新时间（HH:MM，中国时区）；行情缺失/拉取失败显示「—」占位，不隐藏该行。
+ * 第二行展示「按估算净值收盘」的持仓总收益率（estimateIntradayReturn）。
  */
-function proxyHtml(proxy) {
+function proxyHtml(proxy, metrics) {
   if (!proxy) return '';
   const hasData = Number.isFinite(proxy.changePct);
   const pct = hasData ? Number(proxy.changePct) : null;
   const label = proxy.name || proxy.code;
   const time = hasData && proxy.updatedAt ? fmtCnClock(proxy.updatedAt) : '';
+  const est = hasData ? estimateIntradayReturn(metrics, pct) : null;
   return `
     <div class="fund-est">
-      <span>盘中参考 · ${esc(label)}</span>
-      <b class="num ${hasData ? toneClass(pct) : ''}">${hasData ? fmtPct(pct, { signed: true }) : '—'}</b>
-      <small>${time ? `估算 ${time}` : '估算'}</small>
+      <div class="fund-est-main">
+        <span>盘中参考 · ${esc(label)}</span>
+        <b class="num ${hasData ? toneClass(pct) : ''}">${hasData ? fmtPct(pct, { signed: true }) : '—'}</b>
+        <small>${time ? `估算 ${time}` : '估算'}</small>
+      </div>
+      ${
+        est
+          ? `<div class="fund-est-sub">
+              <span>预估持仓收益</span>
+              <b class="num ${toneClass(est.pnlPct)}">${fmtPct(est.pnlPct, { signed: true })}</b>
+              <small>估算净值 ${fmtNav(est.estNav)}</small>
+            </div>`
+          : ''
+      }
     </div>`;
 }
 
@@ -174,7 +187,7 @@ function fundCard(metrics, valuation = null, macro = null, periodRet = null, pro
         <span class="muted">净值 ${fmtDate(fund.navDate)}</span>
         ${hasPosition ? sparklineSvg(fund.navHistory) : ''}
       </div>
-      ${proxyHtml(proxy)}
+      ${proxyHtml(proxy, metrics)}
       <div class="fund-metrics">
         <div>
           <span>摊薄成本</span>

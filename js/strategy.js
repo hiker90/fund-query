@@ -127,15 +127,61 @@ export function nextSipDates(sip, fromDate, toDate) {
 }
 
 /**
+ * 定投计划分段：返回按 startDate 升序的方案列表。
+ * 兼容旧版单段字段（freq/weekday/amount/startDate）。
+ */
+export function sipSegments(sip) {
+  if (!sip || !sip.enabled) return [];
+  const list = (Array.isArray(sip.segments) ? sip.segments : [])
+    .filter((seg) => seg && /^\d{4}-\d{2}-\d{2}$/.test(String(seg.startDate || '')) && num(seg.amount) > 0)
+    .map((seg) => ({
+      startDate: String(seg.startDate),
+      freq: seg.freq === 'WEEKLY' ? 'WEEKLY' : 'DAILY',
+      weekday: Number(seg.weekday) >= 1 && Number(seg.weekday) <= 5 ? Number(seg.weekday) : 1,
+      amount: num(seg.amount)
+    }))
+    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  if (list.length > 0) return list;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(sip.startDate || '')) && num(sip.amount) > 0) {
+    return [{
+      startDate: String(sip.startDate),
+      freq: sip.freq === 'WEEKLY' ? 'WEEKLY' : 'DAILY',
+      weekday: Number(sip.weekday) >= 1 && Number(sip.weekday) <= 5 ? Number(sip.weekday) : 1,
+      amount: num(sip.amount)
+    }];
+  }
+  return [];
+}
+
+/** 取某日生效的定投方案段（最后一个 startDate ≤ date 的段） */
+export function sipSegmentAt(segments, date) {
+  let hit = null;
+  for (const seg of segments || []) {
+    if (seg && seg.startDate <= date) hit = seg;
+    else break;
+  }
+  return hit;
+}
+
+/** 某日是否属于该方案段的定投日（工作日 + 每周模式匹配周几） */
+function isSipDay(seg, dateStr) {
+  if (!seg || !isWeekday(dateStr)) return false;
+  if (seg.freq !== 'WEEKLY') return true;
+  return new Date(`${dateStr}T12:00:00`).getDay() === Number(seg.weekday);
+}
+
+/**
  * 计算某基金待执行的定投列表（v6 聚合模式：调用方累加进 sip.totalShares/totalAmount/lastDate）：
  * - 起点 = max(计划起始日, 最近执行日次日, navHistory 首日)；从未执行过 → 从计划起始日起
  * - 终点 = navHistory 最后一个净值日（今天净值未出则天然跳过，待下次执行时补投）
- * - 仅对「当日有净值」的日期生成（法定节假日无净值自动跳过；周末被 nextSipDates 过滤）
- * - amount 统一取 sip.amount（当前计划金额），策略更改自更改日之后生效
+ * - 仅对「当日有净值」的日期生成（法定节假日无净值自动跳过；周末被 isSipDay 过滤）
+ * - 金额/频率按当日生效的分段方案（sipSegments），计划变更自新段起始日生效
  * 返回 [{ date, nav, amount, shares }]（升序）
  */
 export function computeSipTrades(fund, sip) {
-  if (!sip || !sip.enabled || !(sip.amount > 0)) return [];
+  if (!sip || !sip.enabled) return [];
+  const segments = sipSegments(sip);
+  if (segments.length === 0) return [];
   const history = (Array.isArray(fund.navHistory) ? fund.navHistory : [])
     .filter((item) => item && item.date && item.nav > 0)
     .sort((a, b) => a.date.localeCompare(b.date));
@@ -144,31 +190,79 @@ export function computeSipTrades(fund, sip) {
   const navMap = new Map(history.map((item) => [item.date, item.nav]));
   const firstNavDate = history[0].date;
   const lastNavDate = history[history.length - 1].date;
-  const startCandidates = [sip.startDate || firstNavDate, firstNavDate];
+  const startCandidates = [segments[0].startDate || firstNavDate, firstNavDate];
   if (sip.lastDate) startCandidates.push(nextDay(sip.lastDate));
   const fromDate = startCandidates.sort()[Math.max(0, startCandidates.length - 1)];
   if (fromDate > lastNavDate) return [];
 
-  return nextSipDates(sip, fromDate, lastNavDate)
-    .filter((date) => navMap.has(date))
-    .map((date) => ({
-      date,
-      nav: navMap.get(date),
-      amount: sip.amount,
-      shares: sip.amount / navMap.get(date)
-    }));
+  const result = [];
+  const cursor = new Date(`${fromDate}T12:00:00`);
+  const end = new Date(`${lastNavDate}T12:00:00`);
+  while (cursor <= end) {
+    const iso = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+    const seg = sipSegmentAt(segments, iso);
+    const nav = navMap.get(iso);
+    if (seg && nav && isSipDay(seg, iso)) {
+      result.push({ date: iso, nav, amount: seg.amount, shares: seg.amount / nav });
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return result;
+}
+
+/**
+ * 回溯修改定投计划后的累计回算：
+ * 对「本地净值可覆盖」的窗口 [max(首段起始日, 净值首日), 最近执行日] 用新分段重新累加，
+ * 窗口之前的历史累计按差额保留（旧累计 − 旧分段在该窗口的累计）。
+ * 纯函数：返回 { totalShares, totalAmount }。
+ */
+export function recomputeSipAggregate(fund, sip, prevSip) {
+  const prev = prevSip || {};
+  const nextSegments = sipSegments(sip);
+  const prevSegments = sipSegments(prev);
+  const history = (Array.isArray(fund && fund.navHistory) ? fund.navHistory : [])
+    .filter((item) => item && item.date && num(item.nav) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const firstNavDate = history.length ? history[0].date : '';
+  const lastDate = String(prev.lastDate || '');
+  const planStart = nextSegments.length ? nextSegments[0].startDate : '';
+  const fromDate = [planStart, firstNavDate].filter(Boolean).sort().pop() || '';
+  const unchanged = { totalShares: num(prev.totalShares), totalAmount: num(prev.totalAmount) };
+  if (!fromDate || !lastDate || fromDate > lastDate) return unchanged;
+
+  const sumWindow = (segments) => {
+    let amount = 0;
+    let shares = 0;
+    history.forEach((point) => {
+      if (point.date < fromDate || point.date > lastDate) return;
+      const seg = sipSegmentAt(segments, point.date);
+      if (!seg || !isSipDay(seg, point.date)) return;
+      amount += seg.amount;
+      shares += seg.amount / num(point.nav);
+    });
+    return { amount, shares };
+  };
+  const before = sumWindow(prevSegments);
+  const after = sumWindow(nextSegments);
+  // 窗口之前的累计按差额保留；若旧累计小于窗口内理论值（历史被净值回填补齐/数据不一致），
+  // 按 0 兜底而不是把差额倒扣，避免累计被清零
+  return {
+    totalAmount: Math.max(0, num(prev.totalAmount) - before.amount) + after.amount,
+    totalShares: Math.max(0, num(prev.totalShares) - before.shares) + after.shares
+  };
 }
 
 /**
  * 定投聚合 → 一条合成 BUY 交易（用于 computePosition 计算份额/摊薄成本）。
- * date 取计划起始日（最早），保证之后任何卖出的均价扣减都包含定投成本；
+ * date 取计划起始日（最早分段），保证之后任何卖出的均价扣减都包含定投成本；
  * 无累计（totalAmount ≤ 0）返回 null。
  */
 export function sipSyntheticTrade(sip) {
   if (!sip || !sip.enabled || !(sip.totalAmount > 0) || !(sip.totalShares > 0)) return null;
+  const segments = sipSegments(sip);
   return {
     type: 'BUY',
-    date: sip.startDate || sip.lastDate || '',
+    date: segments.length ? segments[0].startDate : (sip.startDate || sip.lastDate || ''),
     nav: sip.totalAmount / sip.totalShares,
     amount: sip.totalAmount,
     shares: sip.totalShares,
@@ -179,7 +273,7 @@ export function sipSyntheticTrade(sip) {
 }
 
 /** YYYY-MM-DD 的次日 */
-function nextDay(dateStr) {
+export function nextDay(dateStr) {
   const date = new Date(`${dateStr}T12:00:00`);
   date.setDate(date.getDate() + 1);
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -221,6 +315,45 @@ export function resolveTradeNav(fund, dateStr) {
 }
 
 /**
+ * 基金转换计划：按转出份额 × 源基金当日净值得到转出金额，
+ * 再以目标基金当日净值折算转入份额（同日一卖一买，两条记录以 convertId 关联）。
+ * - 源基金当日净值未公布 → 源基金转出记录暂存（份额已知、金额待定），净值公布后回填金额并结算转入记录
+ * - 目标基金当日净值未公布 → 金额已确定、转入份额待结算
+ * 纯函数：返回 { ok, reason?, amount, sourceNav, targetNav, targetShares, sourcePending, targetPending }
+ */
+export function computeConversion(sourceFund, targetFund, dateStr, shares) {
+  const empty = {
+    ok: false,
+    amount: 0,
+    sourceNav: 0,
+    targetNav: 0,
+    targetShares: 0,
+    sourcePending: false,
+    targetPending: false
+  };
+  if (!sourceFund || !targetFund) return { ...empty, reason: '请选择要转入的基金' };
+  if (sourceFund.id && targetFund.id && sourceFund.id === targetFund.id) {
+    return { ...empty, reason: '转入基金不能是当前基金' };
+  }
+  const qty = num(shares);
+  if (!(qty > 0)) return { ...empty, reason: '请填写有效的转换份额' };
+  const sourceNavInfo = resolveTradeNav(sourceFund, dateStr);
+  const sourcePending = sourceNavInfo.pending || !(num(sourceNavInfo.nav) > 0);
+  const targetNavInfo = resolveTradeNav(targetFund, dateStr);
+  const targetPending = sourcePending || targetNavInfo.pending || !(num(targetNavInfo.nav) > 0);
+  const amount = sourcePending ? 0 : qty * num(sourceNavInfo.nav);
+  return {
+    ok: true,
+    amount,
+    sourceNav: sourcePending ? 0 : num(sourceNavInfo.nav),
+    targetNav: targetPending ? 0 : num(targetNavInfo.nav),
+    targetShares: targetPending ? 0 : amount / num(targetNavInfo.nav),
+    sourcePending,
+    targetPending
+  };
+}
+
+/**
  * 结算暂存交易（净值更新后调用）：
  * 对每笔 pending 交易，取 navHistory 中首个 date ≥ 交易日 的净值
  * （当日净值已出 → 当日净值；周末/节假日交易 → 下一交易日净值确认）。
@@ -236,6 +369,8 @@ export function settlePendingTrades(fund) {
   let settledCount = 0;
   const next = trades.map((trade) => {
     if (!trade || !trade.pending) return trade;
+    // 转换转入记录：金额取决于源基金当日净值，需等转出记录结算后回填，金额未知时继续暂存
+    if (trade.type === 'BUY' && trade.source === 'CONVERT' && !(num(trade.amount) > 0)) return trade;
     const target = history.find((h) => h.date >= String(trade.date || ''));
     if (!target) return trade;
     const nav = num(target.nav);
@@ -519,8 +654,29 @@ export function computeFundMetrics(fund) {
     takeProfitDone,
     trailingHit,
     addBatches,
-    assetKind
+    assetKind,
+    // 盘中估算用：已结算份额与当日买入市值（当日买入不参与盘中涨跌）
+    settledShares,
+    todayNavValue
   };
+}
+
+/**
+ * 盘中预估持仓收益率：按对标标的涨跌推算基金当日估算净值，
+ * 再算「若以该估值收盘」的持仓总收益率。
+ * 估算市值 = 已结算份额 × 估算净值 + 当日买入市值（当日买入按成交净值计价，不随盘中波动）。
+ * 纯函数：无持仓/净值缺失/涨跌非法 → null。
+ */
+export function estimateIntradayReturn(metrics, changePct) {
+  if (!metrics) return null;
+  const pct = Number(changePct);
+  const nav = num(metrics.nav);
+  const cost = num(metrics.position && metrics.position.cost);
+  const shares = num(metrics.settledShares);
+  if (!Number.isFinite(pct) || !(nav > 0) || !(cost > 0) || !(shares > 0)) return null;
+  const estNav = nav * (1 + pct / 100);
+  const estValue = shares * estNav + num(metrics.todayNavValue);
+  return { estNav, estValue, pnlPct: ((estValue - cost) / cost) * 100 };
 }
 
 export function computePortfolio(state, metricsMap) {

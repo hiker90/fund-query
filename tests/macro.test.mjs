@@ -52,7 +52,7 @@ function assert(name, cond, detail = '') {
   assert('序列太短返回 null', computeEquityBond([{ date: 'a', close: 1 }], new Map([['a', 2]]), 10, 100) === null);
 }
 
-import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy } from '../js/macro.js';
+import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy, parseProxyQuotePayload, parseProxyKlineQuote } from '../js/macro.js';
 
 // computeSpreadBp 期限利差
 {
@@ -95,6 +95,47 @@ import { computeSpreadBp, computeOilYoy, computeRealRate, extractLatestEconomy }
   assert('实际利率：通胀高于名义 → 负值', Math.abs(computeRealRate(3.0, 5.5) - -2.5) < 1e-9);
   assert('实际利率：油价数据缺失返回 null', computeRealRate(4.5, null) === null);
   assert('实际利率：收益率缺失返回 null', computeRealRate(NaN, 2.5) === null);
+}
+
+// parseProxyQuotePayload 盘中对标行情解析
+{
+  const payload = {
+    data: {
+      diff: [
+        { f12: '000905', f13: 0, f14: '厦门港务', f2: 8.2, f3: 1.1 },
+        { f12: '000905', f13: 1, f14: '中证500', f2: 6500, f3: -0.8 },
+        { f12: '399006', f13: 0, f14: '创业板指', f2: 2200, f3: 0 },
+        { f12: 'NDX100', f13: 100, f14: '纳斯达克100', f2: 21000, f3: 0.6 },
+        { f12: 'AU9999', f13: 118, f14: '黄金9999', f2: '-', f3: '-' }
+      ]
+    }
+  };
+  const map = parseProxyQuotePayload(['000905', '399006', 'ndx100', 'AU9999', '999999'], payload);
+  assert('对标行情：同码按市场优先级选中证500而非深市股票', map.get('000905')?.name === '中证500');
+  assert('对标行情：真实 0% 涨跌保留', map.get('399006')?.changePct === 0);
+  assert('对标行情：字母代码统一大写并解析', map.get('NDX100')?.changePct === 0.6);
+  assert('对标行情：停牌/非法涨跌不生成伪 0% 数据', !map.has('AU9999'));
+  assert('对标行情：响应缺漏标的保持缺漏供单只补拉', !map.has('999999'));
+  assert('对标行情：空响应返回空 Map', parseProxyQuotePayload(['000300'], { data: null }).size === 0);
+}
+
+// parseProxyKlineQuote 独立日 K 兜底
+{
+  const payload = {
+    data: {
+      klines: [
+        '2026-12-21,3900.00,-',
+        '2026-12-22,3931.10,0.04'
+      ]
+    }
+  };
+  const quote = parseProxyKlineQuote('000300', payload);
+  assert('日 K 兜底：最新点解析收盘与涨跌幅', quote?.price === 3931.1 && quote?.changePct === 0.04);
+  const fallback = parseProxyKlineQuote('000300', {
+    data: { klines: ['2026-12-22,-,-', '2026-12-21,3900.00,-0.20'] }
+  });
+  assert('日 K 兜底：最新点停牌时向前取有效点', fallback?.changePct === -0.2);
+  assert('日 K 兜底：空数据返回 null', parseProxyKlineQuote('000300', { data: null }) === null);
 }
 
 // extractLatestEconomy 经济数据提取（GDP/CPI/PPI/PMI）

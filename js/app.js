@@ -3,8 +3,12 @@ import {
   backtestStrategy,
   classifyAssetClass,
   computeFundMetrics,
+  computeConversion,
   computePeakNav,
   computeSipTrades,
+  nextDay,
+  recomputeSipAggregate,
+  sipSegments,
   fundAssetKind,
   isTradingTime,
   resolveProxy,
@@ -306,7 +310,8 @@ async function backfillAllHistories(funds) {
 // ===== 盘中对标行情（push2 实时涨跌，替代已下线的场外基金官方估值）=====
 // 仅交易时段（isTradingTime）拉取与展示；内存缓存 60 秒（盘中 1 分钟自动刷新），禁止写 localStorage。
 const proxyQuoteCache = new Map(); // 对标代码 → { quote: 上次成功行情|null, lastGoodAt, lastTryAt }；失败降级保留 quote 不置空
-const PROXY_QUOTE_TTL_MS = 60 * 1000;
+const PROXY_QUOTE_TTL_MS = 60 * 1000; // 有当日成功行情：1 分钟刷新
+const PROXY_QUOTE_RETRY_MS = 15 * 1000; // 尚无当日行情：15 秒快速重试，避免一次失败后空白整分钟
 let proxyLoading = false;
 let proxyQuotesMap = new Map(); // 渲染快照：fundId → { code, name, custom, price, changePct, updatedAt }
 
@@ -365,7 +370,9 @@ async function loadProxyQuotes({ force = false } = {}) {
     const proxy = resolveProxy(fund);
     if (!proxy) continue;
     const cached = proxyQuoteCache.get(proxy.code);
-    if (force || !cached || now - cached.lastTryAt >= PROXY_QUOTE_TTL_MS) staleCodes.add(proxy.code);
+    const hasTodayQuote = cached && cached.quote && bjDaySeq(cached.lastGoodAt) === bjDaySeq(now);
+    const waitMs = hasTodayQuote ? PROXY_QUOTE_TTL_MS : PROXY_QUOTE_RETRY_MS;
+    if (force || !cached || now - cached.lastTryAt >= waitMs) staleCodes.add(proxy.code);
   }
   if (staleCodes.size > 0) {
     proxyLoading = true;
@@ -395,10 +402,11 @@ async function loadProxyQuotes({ force = false } = {}) {
   commitProxyQuotesMap();
 }
 
-// 盘中 1 分钟自动刷新对标行情（仅持仓页可见时拉取与重渲染；手动刷新走 refresh-all）
+// 每 15 秒检查一次：有当日数据时按 60 秒 TTL 刷新；无数据时快速重试。
+// 仅持仓页交易时段发起请求，手动刷新仍走 refresh-all 强制拉取。
 setInterval(() => {
-  if (parseRoute().name === 'holdings' && isTradingTime()) loadProxyQuotes({ force: true }).catch(() => {});
-}, 60 * 1000);
+  if (parseRoute().name === 'holdings' && isTradingTime()) loadProxyQuotes().catch(() => {});
+}, PROXY_QUOTE_RETRY_MS);
 
 async function loadMacro({ force = false } = {}) {
   if (macroLoading) return;
@@ -581,11 +589,45 @@ function raisePeak(fund, navValue, dateStr) {
   if (value > num(fund.peakNav)) fund.peakNav = value;
 }
 
+/**
+ * 转换暂存联动结算：源基金转出记录结算出金额后，把金额回填到目标基金的转入记录，
+ * 再按目标基金当日净值结算份额（目标净值未出则继续暂存）。幂等。
+ * @returns {number} 因此结算完成的转入记录笔数
+ */
+function propagateConversionAmounts() {
+  const settledSells = new Map(); // convertId → 已结算的转出记录
+  state.funds.forEach((item) => {
+    (item.trades || []).forEach((trade) => {
+      if (trade && trade.source === 'CONVERT' && trade.type === 'SELL' && !trade.pending && trade.convertId) {
+        settledSells.set(trade.convertId, trade);
+      }
+    });
+  });
+  let settledTotal = 0;
+  state.funds.forEach((item) => {
+    let touched = false;
+    (item.trades || []).forEach((trade) => {
+      if (!trade || trade.source !== 'CONVERT' || trade.type !== 'BUY' || !trade.convertId) return;
+      if (num(trade.amount) > 0) return; // 金额已回填
+      const sell = settledSells.get(trade.convertId);
+      if (!sell || !(num(sell.amount) > 0)) return;
+      trade.amount = num(sell.amount);
+      touched = true;
+    });
+    if (!touched) return;
+    const { trades, settledCount } = settlePendingTrades(item);
+    if (settledCount > 0) item.trades = trades;
+    settledTotal += settledCount;
+  });
+  return settledTotal;
+}
+
 /** 结算某基金的暂存交易（净值到达后按当日净值确认）；返回结算笔数 */
 function settleFundPending(fund) {
   const { trades, settledCount } = settlePendingTrades(fund);
   if (settledCount > 0) fund.trades = trades;
-  return settledCount;
+  // 转出金额确定后联动结算转入记录（可能落在另一只基金）
+  return settledCount + propagateConversionAmounts();
 }
 
 function applyQuote(fund, quote) {
@@ -713,23 +755,71 @@ function handleSip(form) {
   }
   const startDate = form.elements.startDate.value || strategyTodayISO();
   const prev = fund.sip && fund.sip.enabled ? fund.sip : null;
-  // 更改策略（频率/金额/周几）自更改日生效：聚合累计与最近执行日原样保留，
-  // 之后的待执行期按新 amount/freq 计算，之前的买入记录不受影响。
-  fund.sip = {
+  const weekday = freq === 'WEEKLY' ? sipWeekdayDraft : 1;
+  const nextSegment = { startDate, freq, weekday, amount };
+  const prevSegments = sipSegments(prev);
+  const prevCurrent = prevSegments.length ? prevSegments[prevSegments.length - 1] : null;
+
+  // 计划未变化（起始日、频率、周几、金额都相同）→ 直接返回，避免无意义分段累积
+  if (
+    prev &&
+    startDate === prevSegments[0].startDate &&
+    prevCurrent &&
+    prevCurrent.freq === freq &&
+    prevCurrent.weekday === weekday &&
+    Math.abs(prevCurrent.amount - amount) < 1e-9
+  ) {
+    hideSheet();
+    toast('定投计划未变化', 'warn');
+    return;
+  }
+
+  // 分段方案：
+  // - 起始日未改 → 视为「自下一执行期起生效」，保留全部历史分段（不重写已发生记录）
+  // - 起始日改早/改晚 → 以新起始日为准覆盖其后的旧方案，并回算交叉区间的定投记录
+  let segments;
+  if (!prevSegments.length) {
+    segments = [nextSegment];
+  } else if (startDate === prevSegments[0].startDate) {
+    const from = prev.lastDate ? nextDay(prev.lastDate) : startDate;
+    segments = prevSegments.filter((seg) => seg.startDate < from);
+    segments.push({ ...nextSegment, startDate: from });
+  } else {
+    segments = prevSegments.filter((seg) => seg.startDate < startDate);
+    segments.push(nextSegment);
+  }
+
+  const nextSip = {
     enabled: true,
-    freq,
-    weekday: freq === 'WEEKLY' ? sipWeekdayDraft : 1,
-    amount,
-    startDate: prev && prev.startDate ? prev.startDate : startDate,
+    freq: segments[segments.length - 1].freq,
+    weekday: segments[segments.length - 1].weekday,
+    amount: segments[segments.length - 1].amount,
+    startDate: segments[0].startDate,
+    segments,
     totalShares: prev ? prev.totalShares : 0,
     totalAmount: prev ? prev.totalAmount : 0,
     lastDate: prev ? prev.lastDate : ''
   };
+  // 有历史累计时按新分段回算交叉区间（净值可覆盖部分按新方案重算，窗口外历史按差额保留）
+  if (prev) {
+    const recomputed = recomputeSipAggregate(fund, nextSip, prev);
+    nextSip.totalShares = recomputed.totalShares;
+    nextSip.totalAmount = recomputed.totalAmount;
+  }
+  fund.sip = nextSip;
   persist();
   hideSheet();
   applySip();
   render();
-  toast(prev ? '定投计划已更新，自下一执行期生效' : '定投计划已保存', 'success');
+  const backdated = prev && startDate !== prevSegments[0].startDate && prev.lastDate && startDate <= prev.lastDate;
+  toast(
+    backdated
+      ? `定投计划已更新，已按新方案重算 ${startDate} 起的定投记录`
+      : prev
+        ? '定投计划已更新，自下一执行期生效'
+        : '定投计划已保存',
+    'success'
+  );
 }
 
 /** 目标净值：打开设置 sheet / 保存 / 清除 */
@@ -1261,9 +1351,15 @@ function openTrade(fundId, preset = {}) {
   const metrics = metricsFor(fund);
   const isEmpty = !(metrics.position.shares > 0) && !(fund.trades || []).length;
   showSheet({
-    title: isEmpty ? '登记底仓' : preset.type === 'SELL' ? '登记卖出' : '登记买入',
+    title: isEmpty ? '登记底仓' : preset.type === 'SELL' ? '登记卖出' : preset.type === 'CONVERT' ? '登记转换' : '登记买入',
     subtitle: `${fund.name || fund.code} · 补仓后规则线会自动重算`,
-    body: views.tradeSheetBody(fund, metrics, preset),
+    body: views.tradeSheetBody(fund, metrics, {
+      ...preset,
+      // 转换需要选择转入基金：传入除当前基金外的持仓基金
+      funds: state.funds
+        .filter((item) => item.id !== fund.id)
+        .map((item) => ({ id: item.id, code: item.code, name: item.name }))
+    }),
     tall: true
   });
 }
@@ -1274,6 +1370,11 @@ function openEditTrade(fundId, tradeId) {
   if (!fund) return;
   const trade = (fund.trades || []).find((item) => item.id === tradeId);
   if (!trade) return;
+  // 转换记录成对存在（转出 + 转入），单边修改会破坏对手方金额，需删除后重新登记
+  if (trade.source === 'CONVERT') {
+    toast('转换记录不支持编辑，可删除后重新登记', 'warn');
+    return;
+  }
   showSheet({
     title: '编辑交易',
     subtitle: `${fund.name || fund.code} · 修改日期后净值将按当日重新匹配`,
@@ -1568,12 +1669,84 @@ function handleTrade(form) {
     return;
   }
 
-  const type = form.elements.type.value === 'SELL' ? 'SELL' : 'BUY';
+  const typeRaw = String(form.elements.type?.value || 'BUY');
+  const type = typeRaw === 'SELL' ? 'SELL' : typeRaw === 'CONVERT' ? 'CONVERT' : 'BUY';
   const date = form.elements.date.value || todayISO();
   const source = form.elements.source?.value === 'ADD' ? 'ADD' : 'BASE';
   const editId = String(form.elements.editId?.value || '');
   const origDate = String(form.dataset.origDate || '');
   const origNav = num(form.dataset.origNav);
+
+  // 基金转换：转出份额 × 源基金当日净值 = 转出金额，再按目标基金当日净值折算转入份额
+  // 生成成对记录（转出 SELL + 转入 BUY，convertId 关联），目标基金净值未出时转入记录暂存
+  if (type === 'CONVERT') {
+    const targetFund = getFund(String(form.elements.convertFund?.value || ''));
+    const convertShares = num(form.elements.convertShares?.value);
+    const plan = computeConversion(fund, targetFund, date, convertShares);
+    if (!plan.ok) {
+      toast(plan.reason, 'error');
+      return;
+    }
+    if (convertShares > metricsFor(fund).position.shares + 1e-6) {
+      toast('转出份额超过当前持仓', 'error');
+      return;
+    }
+    const note = String(form.elements.note.value || '').trim();
+    const convertId = store.uid();
+    const createdAt = Date.now();
+    // 源基金当日净值未公布 → 转出记录暂存（份额已知、金额待定），
+    // 净值到达后结算金额，并回填目标基金转入记录（propagateConversionAmounts）
+    fund.trades.push({
+      id: store.uid(),
+      type: 'SELL',
+      date,
+      nav: plan.sourceNav,
+      amount: plan.amount,
+      shares: convertShares,
+      fee,
+      source: 'CONVERT',
+      tierIndex: null,
+      note,
+      closed: false,
+      pending: plan.sourcePending,
+      convertId,
+      convertFundId: targetFund.id,
+      convertFundCode: targetFund.code,
+      convertFundName: targetFund.name,
+      createdAt
+    });
+    targetFund.trades.push({
+      id: store.uid(),
+      type: 'BUY',
+      date,
+      nav: plan.targetNav,
+      amount: plan.amount,
+      shares: plan.targetShares,
+      fee: 0,
+      source: 'CONVERT',
+      tierIndex: null,
+      note,
+      closed: false,
+      pending: plan.targetPending,
+      convertId,
+      convertFundId: fund.id,
+      convertFundCode: fund.code,
+      convertFundName: fund.name,
+      createdAt
+    });
+    persist();
+    hideSheet();
+    render();
+    toast(
+      plan.sourcePending
+        ? '转换已登记（当日净值未公布，净值更新后自动确认）'
+        : plan.targetPending
+          ? '转换已登记（转入基金净值未公布，转入份额待确认）'
+          : '转换已登记：转出与转入已分别计入两只基金',
+      'success'
+    );
+    return;
+  }
 
   // nav 解析：编辑且日期未改 → 沿用原记录净值；否则按 resolveTradeNav 统一口径。
   // 当日净值尚未公布 → 记录暂存（pending），净值更新后以当日净值自动确认
@@ -1793,17 +1966,27 @@ async function deleteTrade(fundId, tradeId) {
   const fund = getFund(fundId);
   const trade = fund && fund.trades.find((item) => item.id === tradeId);
   if (!fund || !trade) return;
+  const isConvert = trade.source === 'CONVERT' && !!trade.convertId;
   const ok = await confirmDialog({
-    title: '删除交易记录',
-    message: '删除后持仓成本与规则线会重新计算，确定继续吗？',
+    title: isConvert ? '删除转换记录' : '删除交易记录',
+    message: isConvert
+      ? '该记录属于基金转换，删除时会同时删除另一侧的转换记录，确定继续吗？'
+      : '删除后持仓成本与规则线会重新计算，确定继续吗？',
     confirmText: '删除',
     danger: true
   });
   if (!ok) return;
   fund.trades = fund.trades.filter((item) => item.id !== tradeId);
+  // 转换成对存在：另一侧记录一并删除，避免单边残留导致金额对不上
+  if (isConvert) {
+    state.funds.forEach((item) => {
+      if (item.id === fund.id) return;
+      item.trades = (item.trades || []).filter((row) => row.convertId !== trade.convertId);
+    });
+  }
   persist();
   render();
-  toast('记录已删除', 'success');
+  toast(isConvert ? '转换记录已删除' : '记录已删除', 'success');
 }
 
 async function resetTiers(fundId) {
@@ -2443,14 +2626,16 @@ document.addEventListener('change', (event) => {
       panel.hidden = panel.dataset.tradePanel !== type;
     });
     const sourceField = form.querySelector('[data-source-field]');
-    if (sourceField) sourceField.hidden = type === 'SELL';
+    if (sourceField) sourceField.hidden = type !== 'BUY';
     const submitBtn = form.querySelector('button[type="submit"]');
     if (submitBtn) {
       submitBtn.textContent = form.elements.editId?.value
         ? '保存修改'
         : type === 'SELL'
           ? '登记卖出'
-          : '登记买入';
+          : type === 'CONVERT'
+            ? '登记转换'
+            : '登记买入';
     }
     updateTradeNavHint();
     return;

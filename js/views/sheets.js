@@ -70,6 +70,7 @@ export function addFundSheetBody(categories = []) {
 
 export function tradeSheetBody(fund, metrics, preset = {}) {
   const isSell = preset.type === 'SELL';
+  const isConvert = preset.type === 'CONVERT';
   const isBase = (preset.source || 'BASE') === 'BASE';
   const lockedSource = Number.isInteger(preset.tierIndex);
   const editId = preset.editTradeId || '';
@@ -106,11 +107,13 @@ export function tradeSheetBody(fund, metrics, preset = {}) {
       </form>`;
   }
 
-  const submitText = editId ? '保存修改' : isSell ? '登记卖出' : '登记买入';
+  const submitText = editId ? '保存修改' : isSell ? '登记卖出' : isConvert ? '登记转换' : '登记买入';
   // 买入计价方式：按金额（份额 = 金额 ÷ 净值）或按份额（金额 = 份额 × 净值）。
   // 编辑已存在的份额买入记录时按原模式回填（trade.buyByShares）
-  const isShareBuy = !isSell && (preset.buyByShares === true || (preset.buyByShares !== false && !(num(preset.amount) > 0) && num(preset.shares) > 0));
+  const isShareBuy = !isSell && !isConvert && (preset.buyByShares === true || (preset.buyByShares !== false && !(num(preset.amount) > 0) && num(preset.shares) > 0));
   const buyMode = isShareBuy ? 'SHARES' : 'AMOUNT';
+  // 转换转入候选基金（排除当前基金）
+  const convertTargets = (preset.funds || []).filter((item) => item && item.id !== fund.id);
 
   return `
     <form class="form" data-form="add-trade" data-fund="${esc(fund.id)}"${
@@ -133,8 +136,9 @@ export function tradeSheetBody(fund, metrics, preset = {}) {
       <input type="hidden" name="tierIndex" value="${Number.isInteger(preset.tierIndex) ? preset.tierIndex : ''}">
       <input type="hidden" name="batchId" value="${esc(preset.batchId || '')}">
 
-      <div class="segmented">
-        <label><input type="radio" name="type" value="BUY" ${isSell ? '' : 'checked'} data-toggle="trade-panel"><span>买入 / 补仓</span></label>
+      <div class="segmented segmented-3">
+        <label><input type="radio" name="type" value="BUY" ${isSell || isConvert ? '' : 'checked'} data-toggle="trade-panel"><span>买入 / 补仓</span></label>
+        <label><input type="radio" name="type" value="CONVERT" ${isConvert ? 'checked' : ''} data-toggle="trade-panel"><span>转换</span></label>
         <label><input type="radio" name="type" value="SELL" ${isSell ? 'checked' : ''} data-toggle="trade-panel"><span>卖出</span></label>
       </div>
 
@@ -145,7 +149,7 @@ export function tradeSheetBody(fund, metrics, preset = {}) {
 
       <p class="hint-line" id="trade-nav-hint">${navHint}</p>
 
-      <div data-trade-panel="BUY" ${isSell ? 'hidden' : ''}>
+      <div data-trade-panel="BUY" ${isSell || isConvert ? 'hidden' : ''}>
         <div class="segmented" data-buy-mode>
           <label><input type="radio" name="buyMode" value="AMOUNT" ${buyMode === 'AMOUNT' ? 'checked' : ''} data-toggle="buy-mode"><span>按金额</span></label>
           <label><input type="radio" name="buyMode" value="SHARES" ${buyMode === 'SHARES' ? 'checked' : ''} data-toggle="buy-mode"><span>按份额</span></label>
@@ -159,6 +163,26 @@ export function tradeSheetBody(fund, metrics, preset = {}) {
       </div>
       <div data-trade-panel="SELL" ${isSell ? '' : 'hidden'}>
         ${field({ label: '卖出份额（份）', name: 'shares', value: preset.shares || '', placeholder: '0.000', hint: '卖出金额 = 份额 × 当日净值' })}
+      </div>
+      <div data-trade-panel="CONVERT" ${isConvert ? '' : 'hidden'}>
+        ${
+          convertTargets.length
+            ? `<label class="field">
+                <span>转入基金</span>
+                <select name="convertFund">
+                  ${convertTargets
+                    .map(
+                      (item) =>
+                        `<option value="${esc(item.id)}"${
+                          preset.convertFundId === item.id ? ' selected' : ''
+                        }>${esc(item.name || item.code)}（${esc(item.code)}）</option>`
+                    )
+                    .join('')}
+                </select>
+              </label>`
+            : '<p class="hint-line warn">暂无可转入的基金，请先在持仓页添加目标基金</p>'
+        }
+        ${field({ label: '转出份额（份）', name: 'convertShares', value: preset.convertShares || '', placeholder: '0.000', hint: '转出金额 = 份额 × 当日净值，再按目标基金当日净值折算转入份额（同日一卖一买）' })}
       </div>
 
       ${field({ label: '备注', name: 'note', value: preset.note || '', placeholder: '可选', inputmode: 'text' })}

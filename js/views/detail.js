@@ -22,6 +22,7 @@ import {
   resolvePeakStartDate,
   resolveProxy,
   SIP_WEEKDAYS,
+  sipSegments,
   simulateAdd
 } from '../strategy.js';
 import { ASSET_KIND_LABELS, badge, field } from './shared.js';
@@ -220,11 +221,17 @@ function tradesCard(metrics) {
           ? `<ul class="trade-list">${trades
               .map((trade) => {
                 const isSell = trade.type === 'SELL';
-                const sourceLabel = isSell
-                  ? '卖出'
-                  : trade.source === 'ADD'
-                    ? `补仓${Number.isInteger(trade.tierIndex) ? ` · 第 ${trade.tierIndex + 1} 档` : ''}`
-                    : '买入 · 底仓';
+                const isConvert = trade.source === 'CONVERT';
+                const convertName = trade.convertFundName || trade.convertFundCode || '对手方基金';
+                const sourceLabel = isConvert
+                  ? isSell
+                    ? `转换转出 → ${convertName}`
+                    : `转换转入 ← ${convertName}`
+                  : isSell
+                    ? '卖出'
+                    : trade.source === 'ADD'
+                      ? `补仓${Number.isInteger(trade.tierIndex) ? ` · 第 ${trade.tierIndex + 1} 档` : ''}`
+                      : '买入 · 底仓';
                 const amountText = trade.pending && isSell ? '—' : `${isSell ? '-' : '+'}${fmtMoney(trade.amount)}`;
                 const sharesText = trade.pending && !isSell ? '待确认' : `${fmtShares(trade.shares)} 份`;
                 return `
@@ -492,12 +499,14 @@ function sipCard(metrics) {
   const freqLabel = sip.freq === 'WEEKLY'
     ? `每周${(SIP_WEEKDAYS.find((d) => d.value === Number(sip.weekday)) || SIP_WEEKDAYS[0]).label}`
     : '每日';
+  const segments = sipSegments(sip);
+  const currentStart = segments.length ? segments[segments.length - 1].startDate : '';
   return `
     <section class="card sip-card">
       <div class="card-head">
         <div>
           <h2 class="card-title">定投计划</h2>
-          <p class="card-sub">进行中 · 交易日自动买入 · 改动自下期生效</p>
+          <p class="card-sub">进行中 · 交易日自动买入 · 修改起始日会重算其后的记录</p>
         </div>
         <span class="badge tone-ok">进行中</span>
       </div>
@@ -507,8 +516,11 @@ function sipCard(metrics) {
         <div><span>累计定投</span><b class="num">¥ ${fmtMoney(sip.totalAmount || 0)}</b></div>
         <div><span>累计份额</span><b class="num">${fmtMoney(sip.totalShares || 0)} 份</b></div>
         <div><span>最近执行</span><b>${esc(sip.lastDate || '尚未执行')}</b></div>
-        <div><span>起始日</span><b>${esc(sip.startDate || '—')}</b></div>
+        <div><span>起始日</span><b>${esc(segments.length ? segments[0].startDate : (sip.startDate || '—'))}</b></div>
       </div>
+      ${segments.length > 1
+        ? `<p class="hint-line">当前方案自 ${esc(currentStart)} 起生效（共 ${segments.length} 段方案，更早的定投记录按各自起始日计算）</p>`
+        : ''}
       <div class="button-grid">
         <button class="btn ghost" type="button" data-action="open-sip" data-fund="${esc(fund.id)}">编辑计划</button>
         <button class="btn ghost danger-text" type="button" data-action="stop-sip" data-fund="${esc(fund.id)}">停止定投</button>
@@ -523,6 +535,7 @@ function sipSheetBody(fund, today) {
   return `
     <form class="form" data-form="save-sip" data-fund="${esc(fund.id)}">
       <p class="hint">启用后每次刷新会自动为已出净值的交易日补记定投买入（周末与节假日自动跳过）。</p>
+      <p class="hint">修改起始日期会对该日期之后的定投记录按新方案重新计算（更早的记录保持不变）。</p>
       <div class="segmented">
         <label><input type="radio" name="freq" value="DAILY" ${isWeekly ? '' : 'checked'} data-toggle="sip-panel"><span>每日</span></label>
         <label><input type="radio" name="freq" value="WEEKLY" ${isWeekly ? 'checked' : ''} data-toggle="sip-panel"><span>每周</span></label>

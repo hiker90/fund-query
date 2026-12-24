@@ -15,6 +15,7 @@
  */
 
 const TIMEOUT_MS = 10000;
+const PROXY_QUOTE_TIMEOUT_MS = 4000; // 盘中行情时效性优先，单个通道 4 秒超时，避免整轮兜底长时间无数据
 const CACHE_TTL = 5 * 60 * 1000; // 5 分钟内存缓存
 const HISTORY_YEARS = 5;
 const OIL_HISTORY_DAYS = 450; // 取 450 个自然日 WTI 日K：一年约 250 个交易日，留足余量保证 365 天锚点在窗口内
@@ -105,19 +106,25 @@ function buildUrl(host, path, params, extra = {}) {
 
 /**
  * 兜底请求：依次尝试镜像域名 fetch，全部失败后用 JSONP 桥接重试一轮。
+ * cb 只能由 fetchJsonp 拼接一次（重复 cb 会让服务端回调名与本地等待函数不一致）。
+ * validate 可同时拦截 HTTP 成功但 data=null / diff=[] 的业务失败，继续尝试下一通道。
  */
-async function fetchJsonFallback(hosts, path, params) {
+async function fetchJsonFallback(hosts, path, params, { timeout = TIMEOUT_MS, validate = null } = {}) {
   let lastError = null;
   for (const host of hosts) {
     try {
-      return await fetchJson(buildUrl(host, path, params));
+      const payload = await fetchJson(buildUrl(host, path, params), timeout);
+      if (validate && !validate(payload)) throw new Error('接口返回空数据');
+      return payload;
     } catch (error) {
       lastError = error;
     }
   }
   for (const host of hosts) {
     try {
-      return await fetchJsonp(buildUrl(host, path, params, { cb: 'cbMacro' }));
+      const payload = await fetchJsonp(buildUrl(host, path, params), timeout);
+      if (validate && !validate(payload)) throw new Error('接口返回空数据');
+      return payload;
     } catch (error) {
       lastError = error;
     }
@@ -272,21 +279,14 @@ export async function fetchProxySuggestions(input) {
   return out;
 }
 
-/**
- * 批量拉取盘中对标标的行情（push2 ulist，价格 + 日涨跌幅）。
- * 同一请求合并全部候选 secid（按市场优先级排列），用 f13（市场标识）消歧同码证券，
- * 失败向上抛由调用方静默降级。
- * @returns {Promise<Map<string, {name: string, price: number, changePct: number}>>}
- */
-export async function fetchProxyQuotes(codes) {
-  const list = [...new Set((codes || []).map((c) => String(c || '').trim().toUpperCase()).filter(Boolean))];
+function normalizeProxyCodes(codes) {
+  return [...new Set((codes || []).map((c) => String(c || '').trim().toUpperCase()).filter(Boolean))];
+}
+
+/** 解析 ulist 响应并按市场优先级匹配；无效涨跌（停牌/异常 '-'）不生成伪 0% 数据 */
+export function parseProxyQuotePayload(codes, payload) {
+  const list = normalizeProxyCodes(codes);
   const map = new Map();
-  if (list.length === 0) return map;
-  const payload = await fetchJsonFallback(QUOTE_HOSTS, '/api/qt/ulist.np/get', {
-    secids: list.flatMap(proxySecids).join(','),
-    fltt: '2',
-    fields: 'f2,f3,f12,f13,f14'
-  });
   const diff = (payload && payload.data && payload.data.diff) || [];
   const byKey = new Map(); // `${f13}.${code}` → row
   const firstByCode = new Map(); // 同码兜底：保留首个返回行
@@ -309,11 +309,113 @@ export async function fetchProxyQuotes(codes) {
     if (!row) continue;
     const price = Number(row.f2);
     const changePct = Number(row.f3);
+    if (!Number.isFinite(changePct)) continue;
     map.set(code, {
       name: String(row.f14 || '').trim() || code,
       price: Number.isFinite(price) ? price : 0,
-      changePct: Number.isFinite(changePct) ? changePct : 0
+      changePct
     });
+  }
+  return map;
+}
+
+function hasQuoteRows(payload) {
+  const diff = payload && payload.data && payload.data.diff;
+  return Array.isArray(diff) && diff.length > 0;
+}
+
+function fetchProxyQuoteBatch(codes) {
+  return fetchJsonFallback(QUOTE_HOSTS, '/api/qt/ulist.np/get', {
+    secids: codes.flatMap(proxySecids).join(','),
+    fltt: '2',
+    fields: 'f2,f3,f12,f13,f14'
+  }, { timeout: PROXY_QUOTE_TIMEOUT_MS, validate: hasQuoteRows });
+}
+
+/** 日 K 最新点 → 盘中参考（f51 日期 / f53 收盘 / f59 涨跌幅），无效点向前跳过 */
+export function parseProxyKlineQuote(code, payload) {
+  const klines = (payload && payload.data && payload.data.klines) || [];
+  for (let i = klines.length - 1; i >= 0; i -= 1) {
+    const parts = String(klines[i] || '').split(',');
+    if (parts.length < 3 || parts[2] === '' || parts[2] === '-') continue;
+    const price = Number(parts[1]);
+    const changePct = Number(parts[2]);
+    if (!Number.isFinite(changePct)) continue;
+    return {
+      name: String(code || '').toUpperCase(),
+      price: Number.isFinite(price) ? price : 0,
+      changePct
+    };
+  }
+  return null;
+}
+
+/** 独立域名日 K 兜底：ulist 不可用时仍能取到标的当日涨跌幅 */
+async function fetchProxyQuoteKline(code) {
+  let lastError = null;
+  for (const secid of proxySecids(code)) {
+    try {
+      const payload = await fetchJsonFallback(KLINE_HOSTS, '/api/qt/stock/kline/get', {
+        secid,
+        klt: '101',
+        fqt: '0',
+        fields1: 'f1,f2',
+        fields2: 'f51,f53,f59',
+        lmt: '2',
+        end: '20500101'
+      }, {
+        timeout: PROXY_QUOTE_TIMEOUT_MS,
+        validate: (value) => {
+          const rows = value && value.data && value.data.klines;
+          return Array.isArray(rows) && rows.length > 0;
+        }
+      });
+      const quote = parseProxyKlineQuote(code, payload);
+      if (quote) return quote;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('日 K 行情不可用');
+}
+
+/**
+ * 批量拉取盘中对标标的行情（push2 ulist，价格 + 日涨跌幅）。
+ * 先合并全部候选 secid 一次请求；空数据会触发镜像/JSONP 重试，批量缺漏或失败后再按单只补拉，
+ * 防止某个无效 secid 拖累全部基金。全部通道失败才向上抛，由调用方保留上次成功数据。
+ * @returns {Promise<Map<string, {name: string, price: number, changePct: number}>>}
+ */
+export async function fetchProxyQuotes(codes) {
+  const list = normalizeProxyCodes(codes);
+  const map = new Map();
+  if (list.length === 0) return map;
+  let batchError = null;
+  try {
+    const payload = await fetchProxyQuoteBatch(list);
+    for (const [code, quote] of parseProxyQuotePayload(list, payload)) map.set(code, quote);
+  } catch (error) {
+    batchError = error;
+  }
+
+  const missing = list.filter((code) => !map.has(code));
+  if (missing.length > 0) {
+    const results = await Promise.allSettled(missing.map(async (code) => {
+      try {
+        const payload = await fetchProxyQuoteBatch([code]);
+        const quote = parseProxyQuotePayload([code], payload).get(code);
+        if (quote) return quote;
+      } catch {
+        // 单只 ulist 仍失败时继续走独立日 K 域名
+      }
+      return fetchProxyQuoteKline(code);
+    }));
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled' && result.value) map.set(missing[index], result.value);
+    });
+    if (map.size === 0 && batchError) {
+      const failed = results.find((result) => result.status === 'rejected');
+      throw (failed && failed.reason) || batchError;
+    }
   }
   return map;
 }

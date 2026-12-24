@@ -40,21 +40,49 @@ function sanitizeAssetTargets(raw) {
   return targets;
 }
 
-/**
- * 定投计划清洗：非法/空 → null（未启用）。
- * v6 起定投不再逐笔落 trades，改为聚合累计：totalShares/totalAmount/lastDate。
- * 历史字段缺失按 0/'' 补齐（迁移保证幂等）。
- */
-function sanitizeSip(raw) {
-  if (!raw || typeof raw !== 'object' || raw.enabled !== true) return null;
-  const amount = Number(raw.amount);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  const freq = raw.freq === 'WEEKLY' ? 'WEEKLY' : 'DAILY';
-  const weekdayRaw = Number(raw.weekday);
-  const weekday = Number.isInteger(weekdayRaw) && weekdayRaw >= 1 && weekdayRaw <= 5 ? weekdayRaw : 1;
+/** 单段定投方案清洗：起始日合法且金额 > 0 才保留 */
+function sanitizeSipSegment(raw) {
+  if (!raw || typeof raw !== 'object') return null;
   const startDate = typeof raw.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.startDate)
     ? raw.startDate
     : '';
+  const amount = Number(raw.amount);
+  if (!startDate || !Number.isFinite(amount) || amount <= 0) return null;
+  const freq = raw.freq === 'WEEKLY' ? 'WEEKLY' : 'DAILY';
+  const weekdayRaw = Number(raw.weekday);
+  return {
+    startDate,
+    freq,
+    weekday: Number.isInteger(weekdayRaw) && weekdayRaw >= 1 && weekdayRaw <= 5 ? weekdayRaw : 1,
+    amount
+  };
+}
+
+/**
+ * 定投计划清洗：非法/空 → null（未启用）。
+ * v6 起定投不再逐笔落 trades，改为聚合累计：totalShares/totalAmount/lastDate。
+ * v8 起支持分段方案 segments（回溯修改起始日后按新旧方案交叉区间重算）：
+ * 旧数据无 segments 时用顶层 freq/weekday/amount/startDate 合成单段（迁移幂等）。
+ */
+function sanitizeSip(raw) {
+  if (!raw || typeof raw !== 'object' || raw.enabled !== true) return null;
+  const legacy = sanitizeSipSegment({
+    startDate: raw.startDate,
+    freq: raw.freq,
+    weekday: raw.weekday,
+    amount: raw.amount
+  });
+  const byDate = new Map();
+  (Array.isArray(raw.segments) ? raw.segments : []).forEach((item) => {
+    const seg = sanitizeSipSegment(item);
+    if (seg) byDate.set(seg.startDate, seg);
+  });
+  let segments = [...byDate.values()].sort((a, b) => a.startDate.localeCompare(b.startDate));
+  if (segments.length === 0) {
+    if (!legacy) return null;
+    segments = [legacy];
+  }
+  const current = segments[segments.length - 1];
   const totalShares = Number(raw.totalShares);
   const totalAmount = Number(raw.totalAmount);
   const lastDate = typeof raw.lastDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.lastDate)
@@ -62,10 +90,12 @@ function sanitizeSip(raw) {
     : '';
   return {
     enabled: true,
-    freq,
-    weekday,
-    amount,
-    startDate,
+    // 顶层字段与「当前方案」（最后一段）保持一致，便于旧代码/UI 读取
+    freq: current.freq,
+    weekday: current.weekday,
+    amount: current.amount,
+    startDate: segments[0].startDate,
+    segments,
     totalShares: Number.isFinite(totalShares) && totalShares > 0 ? totalShares : 0,
     totalAmount: Number.isFinite(totalAmount) && totalAmount > 0 ? totalAmount : 0,
     lastDate
@@ -94,7 +124,7 @@ function sanitizeTrade(trade) {
     amount: num(trade.amount),
     shares: num(trade.shares),
     fee: num(trade.fee),
-    source: ['ADD', 'SIP', 'MANUAL', 'AUTO'].includes(trade.source) ? trade.source : 'BASE',
+    source: ['ADD', 'SIP', 'MANUAL', 'AUTO', 'CONVERT'].includes(trade.source) ? trade.source : 'BASE',
     tierIndex: Number.isInteger(trade.tierIndex) ? trade.tierIndex : null,
     note: typeof trade.note === 'string' ? trade.note : '',
     closed: Boolean(trade.closed),
@@ -102,6 +132,15 @@ function sanitizeTrade(trade) {
     pending: Boolean(trade.pending),
     // 份额买入标记：true 时结算按「金额 = 份额 × 净值」（旧数据无此字段 = 按金额买入）
     ...(type === 'BUY' && trade.buyByShares ? { buyByShares: true } : {}),
+    // 基金转换：同一 convertId 关联转出/转入两条记录，冗余对手方基金信息便于展示
+    ...(trade.source === 'CONVERT' && typeof trade.convertId === 'string' && trade.convertId
+      ? {
+          convertId: trade.convertId,
+          convertFundId: typeof trade.convertFundId === 'string' ? trade.convertFundId : '',
+          convertFundCode: typeof trade.convertFundCode === 'string' ? trade.convertFundCode : '',
+          convertFundName: typeof trade.convertFundName === 'string' ? trade.convertFundName.slice(0, 40) : ''
+        }
+      : {}),
     createdAt: num(trade.createdAt) || Date.now()
   };
 }

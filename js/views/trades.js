@@ -94,13 +94,19 @@ export function tradesPage(state, metricsMap) {
         : '';
     lastMonth = month;
     const isSell = trade.type === 'SELL';
-    const sourceLabel = isSell
-      ? '卖出'
-      : trade.source === 'ADD'
-        ? `补仓${Number.isInteger(trade.tierIndex) ? ` · 第 ${trade.tierIndex + 1} 档` : ''}`
-        : trade.source === 'SIP'
-          ? '定投买入'
-          : '买入 · 底仓';
+    const isConvert = trade.source === 'CONVERT';
+    const convertName = trade.convertFundName || trade.convertFundCode || '对手方基金';
+    const sourceLabel = isConvert
+      ? isSell
+        ? `转换转出 → ${convertName}`
+        : `转换转入 ← ${convertName}`
+      : isSell
+        ? '卖出'
+        : trade.source === 'ADD'
+          ? `补仓${Number.isInteger(trade.tierIndex) ? ` · 第 ${trade.tierIndex + 1} 档` : ''}`
+          : trade.source === 'SIP'
+            ? '定投买入'
+            : '买入 · 底仓';
     // 暂存记录：净值未定 → 已知的一侧正常展示，未知的一侧显示待确认
     // （按金额买入：金额已知/份额待确认；按份额买入与卖出：份额已知/金额待确认）
     const navText = trade.pending ? '净值待确认' : `净值 ${fmtNav(trade.nav)}`;
